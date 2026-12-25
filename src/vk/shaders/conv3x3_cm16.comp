@@ -19,6 +19,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
+#ifndef FP8_OUT
+#define FP8_OUT 0
+#endif
+#if FP8_OUT
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_8bit_storage : require
+#endif
 
 layout(local_size_x_id = 0) in;
 
@@ -284,6 +291,38 @@ void main()
 #if GATE != 2
     barrier();  // the halo is no longer read: shared memory becomes the staging tile [TH*TW][SP]
 #endif
+#if FP8_OUT && COLB && OUT == 0 && GATE == 0
+    {
+        const int SP8_16 = (COUTP + 16) / 16;
+        [[unroll]] for (int i = 0; i < WR; i++) {
+            [[unroll]] for (int n = 0; n < NT; n++) {
+                coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> qo;
+                for (int e = 0; e < acc[i][n].length(); e++)
+                    qo[e] = floate4m3_t(clamp(float(acc[i][n][e]) * 4.0, -448.0, 448.0));
+                coopMatStore(qo, sm, uint((row0 + i) * TW * SP8_16 + n), uint(SP8_16), gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        const int lane = int(gl_SubgroupInvocationID);
+        const int VPO = COUTP / 16;
+        const int TOTAL_V = TW * VPO;
+        [[unroll]] for (int i = 0; i < WR; i++) {
+            const int oy = ty0 + row0 + i;
+            if (oy < H) {
+                const int row_base = (oy * W + tx0) * VPO;
+                const int sm_row = (row0 + i) * TW * SP8_16;
+                [[unroll]] for (int q0 = 0; q0 < TOTAL_V; q0 += 32) {
+                    const int q = q0 + lane;
+                    if (q < TOTAL_V) {
+                        const int px = q / VPO, v = q - px * VPO;
+                        if (tx0 + px < W) dst_v[row_base + q] = sm[sm_row + px * SP8_16 + v];
+                    }
+                }
+            }
+        }
+    }
+#else
     [[unroll]] for (int i = 0; i < WR; i++)
         [[unroll]] for (int n = 0; n < NT; n++)
             coopMatStore(acc[i][n], sm, uint((row0 + i) * TW * (SP / 8) + n * 2), uint(SP / 8),
@@ -311,5 +350,6 @@ void main()
     barrier();
 
     write_out(tid, nth, tx0, ty0, H, W);
+#endif
 #endif
 }
