@@ -483,8 +483,11 @@ Same RX 9070 XT (RDNA4, `1002:7550`, 16 GiB VRAM) + AMD Ryzen 7 7800X3D (8C/16T)
   for 32-ch Compact chains (`AJI_VK_FP8=0` opt-out; gated SPAN models remain in FP16).
 - Zero-cost 5-byte AV1 `show_existing_frame` OBU injection for held frames on `av1_amf`
   (`AJI_AV1_SKIP_HELD=0` opt-out; verified `0` errors on software `dav1d` and hardware `d3d11va`).
-- Multi-threaded CPU decode offload for `<= 1080p` AMF encodes (`AJI_AMF_HWDEC=1` opt-out).
-- CPU AVX2 (`_mm256_sad_epu8`) pre-upload held-frame detection (`PSNR = inf` vs GPU `aji_frame_diff`,
+- Multi-threaded CPU decode offload for `<= 1080p` AMF encodes (`AJI_AMF_HWDEC=1` opt-out) paired with
+  a 4-slot D3D11 staging ring and direct AVX2 planar→semiplanar packer (`YUV420P → NV12`,
+  `YUV420P10LE → P010LE`) bypassing `libswscale` (`PSNR = inf` bit-for-bit identical).
+- CPU AVX2 pre-upload held-frame detection for both 8-bit (`_mm256_sad_epu8`) and 10-bit/16-bit
+  (`_mm256_max_epu16`/`_mm256_min_epu16`) frames (`PSNR = inf` vs GPU `aji_frame_diff`,
   `AJI_CPU_HELD=0` opt-out).
 
 Pure GPU model-only (`aji_vk_model_test`, 1920x1080 → 3840x2160):
@@ -495,7 +498,21 @@ Pure GPU model-only (`aji_vk_model_test`, 1920x1080 → 3840x2160):
 | `2x_AnimeJaNai_V2_Compact_36k` (64 ch, 18L) | 27.73 | **16.08** (**14.87**) | **1.72x–1.86x** | 57.06 dB / 0.99932 |
 | `2x_AnimeJaNai_V2_UltraCompact_fp16` (64 ch, 10L) | 12.39 | **8.23** (**8.04**) | **1.51x** | 61.92 dB *(crop sim)* |
 
-End-to-end 1080p → 4K 10-bit `av1_amf` (`aji_encode`, 481-frame 1080p anime clip, 58.6% held):
+Sustained 9m 24s real-anime encode (`13,525` frames, 1080p 7 Mbps H.264 → 4K 10-bit `av1_amf`, `best_compact32n8_p3_hybrid_fp32`, `3,398/13,525 = 25.1%` held):
+
+| Configuration (`-rc cqp -qp_i 49 -qp_p 49`) | Wall (s) | Avg FPS | Steady Min | Steady p10 | Steady Median | Steady Max | Size (MB) | Parity / Decode |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Previous PR (`balanced`, FP16 + D3D11VA + GPU diff, no AV1 skip) | 102.72 | 131.7 | 99.0 | 118.2 | 127.9 | 171.0 | 1,094.2 | ref (3,398 held, 0.37 ms/cmp) |
+| New (`quality`, reuse ON — VCN quality ceiling on non-held) | 134.11 | 101.2 | 72.4 | 76.7 | 81.6 | 240.9 | 1,078.1 | `d3d11va` 0 errs, 13,525 pkts |
+| New (`balanced`, `--no-reuse-held-frames` / **0% held**) | **60.32** | **224.2** | **200.8** | **221.5** | **224.6** | **239.7** | 1,123.9 | 0 drops < 200 fps |
+| New (`balanced`, reuse ON + AVX2 D3D11 staging ring) | **45.35** | **298.3** | **227.0** | **235.2** | **288.1** | **490.5** | 1,118.2 | `PSNR = inf` vs swscale; 0.128 ms/cmp |
+| New (`speed`, reuse ON + AVX2 D3D11 staging ring) | **39.30** | **344.2** | **247.6** | **276.0** | **334.2** | **562.8** | 1,138.8 | `d3d11va` 0 errs; 0.124 ms/cmp |
+
+10-bit HEVC (`yuv420p10le`, 600 frames, `308/600 = 51.3%` held): AVX2 16-bit held-frame diff averaged
+**0.304 ms/comparison** (vs 0.33 ms GPU `aji_frame_diff`, **1,530/1,530** identical comparisons) and
+direct AVX2 `YUV420P10LE → P010LE` D3D11 staging matched the GPU reference **bit-for-bit (`PSNR = inf`)**.
+
+Short anime clip (`481` frames, 58.6% held, 1080p → 4K 10-bit `av1_amf`):
 
 | Model & `av1_amf` Preset | Before (FP16 + D3D11VA + no skip) | After (FP8 + CPU dec + AV1 skip + AVX2) | Speedup | Size (MB) | Lossless-Master PSNR / SSIM |
 |---|---:|---:|---:|---:|---:|

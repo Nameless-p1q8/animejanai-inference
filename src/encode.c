@@ -644,8 +644,14 @@ typedef struct {
     int              av1_emit_slot;  /* refresh slot (0..7) of last written real packet */
     uint32_t         av1_emit_id;    /* current_frame_id of last written real packet */
     int64_t          av1_skipped;    /* total frames bypassed via show_existing_frame */
-    struct { int64_t anchor_pts; int64_t held_pts; } av1_q[256];
+    struct { int64_t anchor_pts; int64_t held_pts; } av1_q[1024];
     int              av1_q_head, av1_q_n;
+
+    /* Persistent 4-slot D3D11 staging texture ring for zero-swscale AVX2
+     * planar YUV420P/YUV420P10LE -> NV12/P010LE uploads */
+    void            *d3d11_stage[4];
+    int              d3d11_stage_fmt, d3d11_stage_w, d3d11_stage_h;
+    int              d3d11_stage_idx;
 
     /* CPU AVX2 pre-upload held-frame detector (decides before to_device(),
      * skipping swscale, PCIe upload, D3D11 copy, D3D11 mark, and GPU diff) */
@@ -662,6 +668,7 @@ typedef struct {
 } enc_ctx;
 
 /* forward decls */
+static int cpu_has_avx2(void);
 static int emit_output(enc_ctx *c, AVFrame *cuda_out, int64_t pts);
 static int emit_output_ex(enc_ctx *c, AVFrame *cuda_out, int64_t pts, int held);
 static int drain_encoder(enc_ctx *c, int flush);
@@ -2175,6 +2182,191 @@ static void pad_edges(AVFrame *f, int w, int h)
     }
 }
 
+#ifdef _WIN32
+static void d3d11_stage_free(enc_ctx *c)
+{
+    for (int i = 0; i < 4; i++) {
+        if (c->d3d11_stage[i]) {
+            ID3D11Texture2D_Release((ID3D11Texture2D *)c->d3d11_stage[i]);
+            c->d3d11_stage[i] = NULL;
+        }
+    }
+    c->d3d11_stage_fmt = AV_PIX_FMT_NONE;
+    c->d3d11_stage_w = c->d3d11_stage_h = 0;
+}
+
+/* Pack planar YUV420P -> NV12 or YUV420P10LE -> P010LE (or copy NV12/P010LE)
+ * directly into a mapped 4-slot D3D11 staging ring and CopySubresourceRegion
+ * to dev, bypassing libswscale + intermediate AVFrame allocation.
+ * Returns 1 if uploaded, 0 to fall back to swscale + av_hwframe_transfer_data. */
+static int d3d11_upload_fast(enc_ctx *c, const AVFrame *src,
+                             enum AVPixelFormat sw, AVFrame *dev)
+{
+    if (!c->dml || c->sq_before || src->width != c->src_w || src->height != c->src_h)
+        return 0;
+    const int sfmt = src->format;
+    const int is_nv12_out = (sw == AV_PIX_FMT_NV12) &&
+        (sfmt == AV_PIX_FMT_YUV420P || sfmt == AV_PIX_FMT_YUVJ420P || sfmt == AV_PIX_FMT_NV12);
+    const int is_p010_out = (sw == AV_PIX_FMT_P010LE) &&
+        (sfmt == AV_PIX_FMT_YUV420P10LE || sfmt == AV_PIX_FMT_P010LE);
+    if (!is_nv12_out && !is_p010_out)
+        return 0;
+
+    AVHWDeviceContext *dc = (AVHWDeviceContext *)c->hw_device->data;
+    AVD3D11VADeviceContext *dx = (AVD3D11VADeviceContext *)dc->hwctx;
+    const int w = c->src_w, h = c->src_h;
+
+    if (!c->d3d11_stage[0] || c->d3d11_stage_fmt != (int)sw ||
+        c->d3d11_stage_w != w || c->d3d11_stage_h != h) {
+        d3d11_stage_free(c);
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof td);
+        td.Width = (UINT)w;
+        td.Height = (UINT)h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = is_p010_out ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        for (int i = 0; i < 4; i++) {
+            ID3D11Texture2D *tex = NULL;
+            if (FAILED(ID3D11Device_CreateTexture2D(dx->device, &td, NULL, &tex))) {
+                d3d11_stage_free(c);
+                return 0;
+            }
+            c->d3d11_stage[i] = tex;
+        }
+        c->d3d11_stage_fmt = (int)sw;
+        c->d3d11_stage_w = w;
+        c->d3d11_stage_h = h;
+    }
+
+    ID3D11Texture2D *stage = (ID3D11Texture2D *)c->d3d11_stage[c->d3d11_stage_idx++ & 3];
+    D3D11_MAPPED_SUBRESOURCE map;
+    dx->lock(dx->lock_ctx);
+    HRESULT hr = ID3D11DeviceContext_Map(dx->device_context, (ID3D11Resource *)stage,
+                                         0, D3D11_MAP_WRITE, 0, &map);
+    if (FAILED(hr)) {
+        dx->unlock(dx->lock_ctx);
+        return 0;
+    }
+
+    uint8_t *dst_y = (uint8_t *)map.pData;
+    const size_t dp = (size_t)map.RowPitch;
+    uint8_t *dst_uv = dst_y + (size_t)h * dp;
+    const int avx2 = cpu_has_avx2();
+
+    if (is_nv12_out) {
+        const uint8_t *sy = src->data[0];
+        const int spy = src->linesize[0];
+        if ((size_t)spy == dp && dp == (size_t)w) {
+            memcpy(dst_y, sy, (size_t)w * (size_t)h);
+        } else {
+            for (int y = 0; y < h; y++)
+                memcpy(dst_y + (size_t)y * dp, sy + (size_t)y * spy, (size_t)w);
+        }
+        const int ch = h / 2, cw = w / 2;
+        if (sfmt == AV_PIX_FMT_NV12) {
+            const uint8_t *suv = src->data[1];
+            const int spuv = src->linesize[1];
+            for (int y = 0; y < ch; y++)
+                memcpy(dst_uv + (size_t)y * dp, suv + (size_t)y * spuv, (size_t)w);
+        } else {
+            const uint8_t *su = src->data[1], *sv = src->data[2];
+            const int spu = src->linesize[1], spv = src->linesize[2];
+            for (int y = 0; y < ch; y++) {
+                const uint8_t *ru = su + (size_t)y * spu;
+                const uint8_t *rv = sv + (size_t)y * spv;
+                uint8_t *duv = dst_uv + (size_t)y * dp;
+                int x = 0;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+                if (avx2) {
+                    for (; x + 32 <= cw; x += 32) {
+                        const __m256i u = _mm256_loadu_si256((const __m256i *)(ru + x));
+                        const __m256i v = _mm256_loadu_si256((const __m256i *)(rv + x));
+                        const __m256i lo = _mm256_unpacklo_epi8(u, v);
+                        const __m256i hi = _mm256_unpackhi_epi8(u, v);
+                        _mm256_storeu_si256((__m256i *)(duv + x * 2),
+                                            _mm256_permute2x128_si256(lo, hi, 0x20));
+                        _mm256_storeu_si256((__m256i *)(duv + x * 2 + 32),
+                                            _mm256_permute2x128_si256(lo, hi, 0x31));
+                    }
+                }
+#endif
+                for (; x < cw; x++) {
+                    duv[x * 2] = ru[x];
+                    duv[x * 2 + 1] = rv[x];
+                }
+            }
+        }
+    } else {
+        const int ch = h / 2, cw = w / 2;
+        if (sfmt == AV_PIX_FMT_P010LE) {
+            const uint8_t *sy = src->data[0], *suv = src->data[1];
+            const int spy = src->linesize[0], spuv = src->linesize[1];
+            for (int y = 0; y < h; y++)
+                memcpy(dst_y + (size_t)y * dp, sy + (size_t)y * spy, (size_t)w * 2);
+            for (int y = 0; y < ch; y++)
+                memcpy(dst_uv + (size_t)y * dp, suv + (size_t)y * spuv, (size_t)w * 2);
+        } else {
+            const uint8_t *sy = src->data[0];
+            const int spy = src->linesize[0];
+            for (int y = 0; y < h; y++) {
+                const uint16_t *ry = (const uint16_t *)(sy + (size_t)y * spy);
+                uint16_t *dy = (uint16_t *)(dst_y + (size_t)y * dp);
+                int x = 0;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+                if (avx2) {
+                    for (; x + 16 <= w; x += 16) {
+                        const __m256i vy = _mm256_loadu_si256((const __m256i *)(ry + x));
+                        _mm256_storeu_si256((__m256i *)(dy + x), _mm256_slli_epi16(vy, 6));
+                    }
+                }
+#endif
+                for (; x < w; x++) dy[x] = (uint16_t)(ry[x] << 6);
+            }
+            const uint8_t *su = src->data[1], *sv = src->data[2];
+            const int spu = src->linesize[1], spv = src->linesize[2];
+            for (int y = 0; y < ch; y++) {
+                const uint16_t *ru = (const uint16_t *)(su + (size_t)y * spu);
+                const uint16_t *rv = (const uint16_t *)(sv + (size_t)y * spv);
+                uint16_t *duv = (uint16_t *)(dst_uv + (size_t)y * dp);
+                int x = 0;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+                if (avx2) {
+                    for (; x + 16 <= cw; x += 16) {
+                        const __m256i u = _mm256_slli_epi16(
+                            _mm256_loadu_si256((const __m256i *)(ru + x)), 6);
+                        const __m256i v = _mm256_slli_epi16(
+                            _mm256_loadu_si256((const __m256i *)(rv + x)), 6);
+                        const __m256i lo = _mm256_unpacklo_epi16(u, v);
+                        const __m256i hi = _mm256_unpackhi_epi16(u, v);
+                        _mm256_storeu_si256((__m256i *)(duv + x * 2),
+                                            _mm256_permute2x128_si256(lo, hi, 0x20));
+                        _mm256_storeu_si256((__m256i *)(duv + x * 2 + 16),
+                                            _mm256_permute2x128_si256(lo, hi, 0x31));
+                    }
+                }
+#endif
+                for (; x < cw; x++) {
+                    duv[x * 2] = (uint16_t)(ru[x] << 6);
+                    duv[x * 2 + 1] = (uint16_t)(rv[x] << 6);
+                }
+            }
+        }
+    }
+
+    ID3D11DeviceContext_Unmap(dx->device_context, (ID3D11Resource *)stage, 0);
+    ID3D11DeviceContext_CopySubresourceRegion(
+        dx->device_context, (ID3D11Resource *)dev->data[0],
+        (UINT)(intptr_t)dev->data[1], 0, 0, 0,
+        (ID3D11Resource *)stage, 0, NULL);
+    dx->unlock(dx->lock_ctx);
+    return 1;
+}
+#endif
+
 /* Hand libaji a device frame in its input format. NVDEC frames already are
  * one (zero-copy); CPU-decoded frames (always, on DirectML), and NVDEC
  * frames in a layout libaji does not read, are repacked on the host and
@@ -2248,6 +2440,19 @@ static AVFrame *to_device(enc_ctx *c, AVFrame *fr)
                       src->format, src->width, src->height);
         pad_edges(padded, src->width, src->height);
         src = padded;
+    }
+    if (!pad && !c->sq_before) {
+#ifdef _WIN32
+        dev = av_frame_alloc();
+        if (dev && av_hwframe_get_buffer(c->src_pool, dev, 0) >= 0 &&
+            d3d11_upload_fast(c, src, sw, dev)) {
+            av_frame_copy_props(dev, fr);
+            av_frame_free(&host);
+            av_frame_free(&fr);
+            return dev;
+        }
+        av_frame_free(&dev);
+#endif
     }
     if (src->format != sw || c->sq_before) {
         const int dw = c->sq_before ? c->src_w : src->width;
@@ -3442,7 +3647,7 @@ static void av1_parse_packet(enc_ctx *c, const uint8_t *data, size_t size)
             if (av1_rb(&b, 1)) continue; /* show_existing_frame == 1 */
             int ftype = (int)av1_rb(&b, 2);
             int show  = (int)av1_rb(&b, 1);
-            if (!show) { c->av1_emit_ok = 0; return; }
+            if (!show) continue;
             int err_res = (ftype == 3 || (ftype == 0 && show))
                         ? 1 : (int)av1_rb(&b, 1);
             av1_rb(&b, 1); /* disable_cdf_update */
@@ -3549,6 +3754,13 @@ static int emit_output_ex(enc_ctx *c, AVFrame *cuda_out, int64_t pts, int held)
             c->av1_q[tail].anchor_pts = c->av1_anchor_pts;
             c->av1_q[tail].held_pts   = pts;
             c->av1_q_n++;
+        }
+        if (c->o.preview && cuda_out) {
+            const int64_t now = av_gettime_relative();
+            if (!c->preview_at || now - c->preview_at >= 1000000) {
+                c->preview_at = now;
+                write_preview(c, cuda_out);
+            }
         }
         c->av1_skipped++;
         c->out_frames++;
@@ -4091,9 +4303,7 @@ static int reuse_anchor_copy(enc_ctx *c, held_frame *h)
 {
     if (c->dml || c->vk) {
         if (!h->copy) return -1;
-        for (int i = 0; i < 4; i++) av_frame_free(&c->cpu_hq[i]);
-    av_frame_free(&c->cpu_anchor);
-    av_frame_free(&c->anchor_src);
+        av_frame_free(&c->anchor_src);
         c->anchor_src = h->copy;
         h->copy = NULL;
         return 0;
@@ -4105,9 +4315,7 @@ static int reuse_anchor_copy(enc_ctx *c, held_frame *h)
         c->anchor_src = av_frame_alloc();
         if (!c->anchor_src ||
             av_hwframe_get_buffer(c->anchor_pool, c->anchor_src, 0) < 0) {
-            for (int i = 0; i < 4; i++) av_frame_free(&c->cpu_hq[i]);
-    av_frame_free(&c->cpu_anchor);
-    av_frame_free(&c->anchor_src);
+            av_frame_free(&c->anchor_src);
             return -1;
         }
     }
@@ -4802,13 +5010,102 @@ static void cpu_plane_diff_u8_avx2(const uint8_t *a, int sa,
     }
     *max_tile = mx;
 }
+static void cpu_plane_diff_u16_avx2(const uint8_t *a, int sa,
+                                    const uint8_t *b, int sb,
+                                    int w, int h, float scale, int do_regions,
+                                    float stop_above,
+                                    float *max_tile, long long rsum[16])
+{
+    const int tx_n = (w + 7) / 8, ty_n = (h + 7) / 8;
+    const __m256i z = _mm256_setzero_si256();
+    const float inv64 = scale / 64.0f;
+    float mx = *max_tile;
+    for (int ty = 0; ty < ty_n; ty++) {
+        const int y0 = ty * 8;
+        const int rh = (y0 + 8 <= h) ? 8 : (h - y0);
+        const int ry = do_regions ? (ty * 4 / ty_n) : 0;
+        int tx = 0;
+        if (rh == 8) {
+            for (; tx + 2 <= tx_n && (tx + 2) * 8 <= w; tx += 2) {
+                const int x0 = tx * 8;
+                __m256i abs0 = z, abs1 = z, sgn0 = z, sgn1 = z;
+                for (int r = 0; r < 8; r++) {
+                    const __m256i va = _mm256_loadu_si256(
+                        (const __m256i *)((const uint16_t *)(a + (size_t)(y0 + r) * sa) + x0));
+                    const __m256i vb = _mm256_loadu_si256(
+                        (const __m256i *)((const uint16_t *)(b + (size_t)(y0 + r) * sb) + x0));
+                    const __m256i d = _mm256_sub_epi16(_mm256_max_epu16(va, vb),
+                                                       _mm256_min_epu16(va, vb));
+                    abs0 = _mm256_add_epi32(abs0, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(d)));
+                    abs1 = _mm256_add_epi32(abs1, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(d, 1)));
+                    if (do_regions) {
+                        const __m256i va0 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(va));
+                        const __m256i vb0 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(vb));
+                        const __m256i va1 = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(va, 1));
+                        const __m256i vb1 = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(vb, 1));
+                        sgn0 = _mm256_add_epi32(sgn0, _mm256_sub_epi32(vb0, va0));
+                        sgn1 = _mm256_add_epi32(sgn1, _mm256_sub_epi32(vb1, va1));
+                    }
+                }
+                __m128i lo0 = _mm_add_epi32(_mm256_castsi256_si128(abs0), _mm256_extracti128_si256(abs0, 1));
+                lo0 = _mm_add_epi32(lo0, _mm_shuffle_epi32(lo0, 0x4e));
+                lo0 = _mm_add_epi32(lo0, _mm_shuffle_epi32(lo0, 0xb1));
+                const int32_t a0 = _mm_cvtsi128_si32(lo0);
+
+                __m128i lo1 = _mm_add_epi32(_mm256_castsi256_si128(abs1), _mm256_extracti128_si256(abs1, 1));
+                lo1 = _mm_add_epi32(lo1, _mm_shuffle_epi32(lo1, 0x4e));
+                lo1 = _mm_add_epi32(lo1, _mm_shuffle_epi32(lo1, 0xb1));
+                const int32_t a1 = _mm_cvtsi128_si32(lo1);
+
+                const int32_t am = a0 > a1 ? a0 : a1;
+                const float m = (float)am * inv64;
+                if (m > mx) {
+                    mx = m;
+                    if (stop_above > 0.0f && mx > stop_above) { *max_tile = mx; return; }
+                }
+                if (do_regions) {
+                    __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(sgn0), _mm256_extracti128_si256(sgn0, 1));
+                    s0 = _mm_add_epi32(s0, _mm_shuffle_epi32(s0, 0x4e));
+                    s0 = _mm_add_epi32(s0, _mm_shuffle_epi32(s0, 0xb1));
+                    rsum[ry * 4 + (tx * 4 / tx_n)] += (long long)_mm_cvtsi128_si32(s0);
+
+                    __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(sgn1), _mm256_extracti128_si256(sgn1, 1));
+                    s1 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, 0x4e));
+                    s1 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, 0xb1));
+                    rsum[ry * 4 + ((tx + 1) * 4 / tx_n)] += (long long)_mm_cvtsi128_si32(s1);
+                }
+            }
+        }
+        for (; tx < tx_n; tx++) {
+            const int x0 = tx * 8;
+            const int rw = (x0 + 8 <= w) ? 8 : (w - x0);
+            int64_t abs_s = 0, sgn_s = 0;
+            for (int r = 0; r < rh; r++) {
+                const uint16_t *pa = (const uint16_t *)(a + (size_t)(y0 + r) * sa) + x0;
+                const uint16_t *pb = (const uint16_t *)(b + (size_t)(y0 + r) * sb) + x0;
+                for (int c = 0; c < rw; c++) {
+                    int d = (int)pb[c] - (int)pa[c];
+                    abs_s += d < 0 ? -d : d;
+                    sgn_s += d;
+                }
+            }
+            const float m = (float)abs_s * (scale / (float)(rw * rh));
+            if (m > mx) {
+                mx = m;
+                if (stop_above > 0.0f && mx > stop_above) { *max_tile = mx; return; }
+            }
+            if (do_regions) rsum[ry * 4 + (tx * 4 / tx_n)] += sgn_s;
+        }
+    }
+    *max_tile = mx;
+}
 #endif
 
 static void cpu_plane_diff_scalar(const uint8_t *a, int sa,
                                   const uint8_t *b, int sb,
                                   int w, int h, int is16, float scale,
-                                  int do_regions, float *max_tile,
-                                  long long rsum[16])
+                                  int do_regions, float stop_above,
+                                  float *max_tile, long long rsum[16])
 {
     const int tx_n = (w + 7) / 8, ty_n = (h + 7) / 8;
     float mx = *max_tile;
@@ -4838,7 +5135,10 @@ static void cpu_plane_diff_scalar(const uint8_t *a, int sa,
                 }
             }
             const float m = (float)abs_s * (scale / (float)(rw * rh));
-            if (m > mx) mx = m;
+            if (m > mx) {
+                mx = m;
+                if (stop_above > 0.0f && mx > stop_above) { *max_tile = mx; return; }
+            }
             if (do_regions) rsum[ry * 4 + (tx * 4 / tx_n)] += sgn_s;
         }
     }
@@ -4857,40 +5157,49 @@ static void cpu_frame_diff(enc_ctx *c, const AVFrame *a, const AVFrame *b,
                                                         : 1.0f;
     float mx = 0.0f;
     long long rsum[16] = {0};
-    const int avx2 = !is16 && cpu_has_avx2();
+    const int avx2 = cpu_has_avx2();
     const int do_r = out_fade != NULL;
 
     /* Plane 0: Y */
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
-    if (avx2)
+    if (avx2 && !is16)
         cpu_plane_diff_u8_avx2(a->data[0], a->linesize[0], b->data[0], b->linesize[0],
                                w, h, do_r, stop_above, &mx, rsum);
+    else if (avx2 && is16)
+        cpu_plane_diff_u16_avx2(a->data[0], a->linesize[0], b->data[0], b->linesize[0],
+                                w, h, scale, do_r, stop_above, &mx, rsum);
     else
 #endif
         cpu_plane_diff_scalar(a->data[0], a->linesize[0], b->data[0], b->linesize[0],
-                              w, h, is16, scale, do_r, &mx, rsum);
+                              w, h, is16, scale, do_r, stop_above, &mx, rsum);
 
     /* Chroma plane(s) — skipped immediately if Y already exceeded stop_above */
     if (!(stop_above > 0.0f && mx > stop_above)) {
         if (is_semi) {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
-            if (avx2)
+            if (avx2 && !is16)
                 cpu_plane_diff_u8_avx2(a->data[1], a->linesize[1], b->data[1], b->linesize[1],
                                        w, h / 2, 0, stop_above, &mx, rsum);
+            else if (avx2 && is16)
+                cpu_plane_diff_u16_avx2(a->data[1], a->linesize[1], b->data[1], b->linesize[1],
+                                        w, h / 2, scale, 0, stop_above, &mx, rsum);
             else
 #endif
                 cpu_plane_diff_scalar(a->data[1], a->linesize[1], b->data[1], b->linesize[1],
-                                      w, h / 2, is16, scale, 0, &mx, rsum);
+                                      w, h / 2, is16, scale, 0, stop_above, &mx, rsum);
         } else {
             for (int p = 1; p <= 2 && !(stop_above > 0.0f && mx > stop_above); p++) {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
-                if (avx2)
+                if (avx2 && !is16)
                     cpu_plane_diff_u8_avx2(a->data[p], a->linesize[p], b->data[p], b->linesize[p],
                                            w / 2, h / 2, 0, stop_above, &mx, rsum);
+                else if (avx2 && is16)
+                    cpu_plane_diff_u16_avx2(a->data[p], a->linesize[p], b->data[p], b->linesize[p],
+                                            w / 2, h / 2, scale, 0, stop_above, &mx, rsum);
                 else
 #endif
                     cpu_plane_diff_scalar(a->data[p], a->linesize[p], b->data[p], b->linesize[p],
-                                          w / 2, h / 2, is16, scale, 0, &mx, rsum);
+                                          w / 2, h / 2, is16, scale, 0, stop_above, &mx, rsum);
             }
         }
     }
@@ -5542,6 +5851,9 @@ static void cleanup(enc_ctx *c)
         avformat_free_context(c->ofmt);
     }
     if (c->ifmt) avformat_close_input(&c->ifmt);
+#ifdef _WIN32
+    d3d11_stage_free(c);
+#endif
     av_buffer_unref(&c->hw_device);
     if (c->ctx_pushed) { CUcontext old; cuCtxPopCurrent(&old); }
 }
