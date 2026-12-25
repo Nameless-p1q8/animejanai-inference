@@ -474,3 +474,119 @@ vs unmodified `plain` & DirectML): lowered models 61.9–65.7 dB (max 0.9–1.5 
 FDAT-M 62.5 dB / HAT-L 64.8 dB / DAT-2 64.4 dB (all max 1 level vs `plain`), RIFE 61.6–64.3 dB,
 TemporalFix 64.8 dB (max 2 levels), ESRGAN 45.7 dB vs `plain` (beats `plain` vs DirectML 43.7 dB on
 MangaJaNai halftone screentone). RDNA2 iGPU (`device 1`) stays on `plain` and passes 118/118 + 34/34.
+
+## AMD Radeon RX 9070 XT (RDNA4 FP8 + Fused-2L + AV1 `show_existing_frame` + AVX2, 2026-12-25)
+
+Same RX 9070 XT (RDNA4, `1002:7550`, 16 GiB VRAM) + AMD Ryzen 7 7800X3D (8C/16T), Windows 11 Pro
+(build 26300), Adrenalin 26.12.1 (`Vulkan 1.4.367`). Branch `amd-fp8-av1-fastpath`:
+- RDNA4 hardware FP8 (`VK_EXT_shader_float8`, 388.6 TFLOPS measured peak) + fused 2-layer LDS kernels
+  for 32-ch Compact chains (`AJI_VK_FP8=0` opt-out; gated SPAN models remain in FP16).
+- Zero-cost 5-byte AV1 `show_existing_frame` OBU injection for held frames on `av1_amf`
+  (`AJI_AV1_SKIP_HELD=0` opt-out; verified `0` errors on software `dav1d` and hardware `d3d11va`).
+- Multi-threaded CPU decode offload for `<= 1080p` AMF encodes (`AJI_AMF_HWDEC=1` opt-out) paired with
+  a 4-slot D3D11 staging ring and direct AVX2 planar→semiplanar packer (`YUV420P → NV12`,
+  `YUV420P10LE → P010LE`) bypassing `libswscale` (`PSNR = inf` bit-for-bit identical).
+- CPU AVX2 pre-upload held-frame detection for both 8-bit (`_mm256_sad_epu8`) and 10-bit/16-bit
+  (`_mm256_max_epu16`/`_mm256_min_epu16`) frames (`PSNR = inf` vs GPU `aji_frame_diff`,
+  `AJI_CPU_HELD=0` opt-out).
+
+Pure GPU model-only (`aji_vk_model_test`, 1920x1080 → 3840x2160):
+
+| Model | FP16 ms | FP8 + Fused-2L ms (kernel sum) | Speedup | Real-Anime 4K10 PSNR / SSIM (FP8 vs FP16) |
+|---|---:|---:|---:|---:|
+| `best_compact32n8_p3_hybrid_fp32` (32 ch, 10L) | 6.05 | **3.12** (**2.72**) | **1.94x–2.22x** | 56.67 dB / 0.99927 |
+| `2x_AnimeJaNai_V2_Compact_36k` (64 ch, 18L) | 27.73 | **16.08** (**14.87**) | **1.72x–1.86x** | 57.06 dB / 0.99932 |
+| `2x_AnimeJaNai_V2_UltraCompact_fp16` (64 ch, 10L) | 12.39 | **8.23** (**8.04**) | **1.51x** | 61.92 dB *(crop sim)* |
+
+Sustained 9m 24s real-anime encode (`13,525` frames, 1080p 7 Mbps H.264 → 4K 10-bit `av1_amf`, `best_compact32n8_p3_hybrid_fp32`, `3,398/13,525 = 25.1%` held):
+
+| Configuration (`-rc cqp -qp_i 49 -qp_p 49`) | Wall (s) | Avg FPS | Steady Min | Steady p10 | Steady Median | Steady Max | Size (MB) | Parity / Decode |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Previous PR (`balanced`, FP16 + D3D11VA + GPU diff, no AV1 skip) | 102.72 | 131.7 | 99.0 | 118.2 | 127.9 | 171.0 | 1,094.2 | ref (3,398 held, 0.37 ms/cmp) |
+| New (`quality`, reuse ON — VCN quality ceiling on non-held) | 134.11 | 101.2 | 72.4 | 76.7 | 81.6 | 240.9 | 1,078.1 | `d3d11va` 0 errs, 13,525 pkts |
+| New (`balanced`, `--no-reuse-held-frames` / **0% held**) | **60.32** | **224.2** | **200.8** | **221.5** | **224.6** | **239.7** | 1,123.9 | 0 drops < 200 fps |
+| New (`balanced`, reuse ON + AVX2 D3D11 staging ring) | **45.35** | **298.3** | **227.0** | **235.2** | **288.1** | **490.5** | 1,118.2 | `PSNR = inf` vs swscale; 0.128 ms/cmp |
+| New (`speed`, reuse ON + AVX2 D3D11 staging ring) | **39.30** | **344.2** | **247.6** | **276.0** | **334.2** | **562.8** | 1,138.8 | `d3d11va` 0 errs; 0.124 ms/cmp |
+
+10-bit HEVC (`yuv420p10le`, 600 frames, `308/600 = 51.3%` held): AVX2 16-bit held-frame diff averaged
+**0.304 ms/comparison** (vs 0.33 ms GPU `aji_frame_diff`, **1,530/1,530** identical comparisons) and
+direct AVX2 `YUV420P10LE → P010LE` D3D11 staging matched the GPU reference **bit-for-bit (`PSNR = inf`)**.
+
+Short anime clip (`481` frames, 58.6% held, 1080p → 4K 10-bit `av1_amf`):
+
+| Model & `av1_amf` Preset | Before (FP16 + D3D11VA + no skip) | After (FP8 + CPU dec + AV1 skip + AVX2) | Speedup | Size (MB) | Lossless-Master PSNR / SSIM |
+|---|---:|---:|---:|---:|---:|
+| `best_compact32n8` `quality qp49` | 71.40 fps | **188.91 fps** | **2.65x** | 6.52 | 50.05 dB / 0.99423 |
+| `best_compact32n8` `balanced qp49` | 71.40 fps | **477.97 fps** | **6.69x** | 6.90 | 50.03 dB / 0.99423 |
+| `best_compact32n8` `balanced qp45` | 71.40 fps | **478.68 fps** | **6.70x** | 7.46 | 50.41 dB / 0.99463 |
+| `best_compact32n8` `speed qp49` | 71.40 fps | **534.66 fps** | **7.49x** | 7.28 | 49.99 dB / 0.99422 |
+| `best_compact32n8` `balanced`/`speed` (`--no-reuse-held-frames`) | 71.40 fps | **225.3 / 241.9 fps** | **3.16x–3.39x** | 7.51 / 7.95 | — |
+| `2x_AnimeJaNai_V2_Compact_36k` `quality qp49` | 61.37 fps | **149.68–152.09 fps** | **2.44x–2.48x** | 7.25 | — |
+| `2x_AnimeJaNai_V2_UltraCompact_fp16` `balanced qp49` | 71.42 fps | **254.57 fps** | **3.56x** | 7.50 | — |
+
+## AMD Radeon RX 5700 XT + Intel Core i5-11400F (RDNA1 Vulkan `plain` + `hevc_amf` + AVX2, 2026-12-25)
+
+Cross-hardware verification using the self-contained portable package on an older non-WMMA RDNA1 GPU:
+- **CPU:** 11th Gen Intel Core i5-11400F @ 2.60 GHz (6C/12T), 31.9 GB RAM
+- **GPU:** AMD Radeon RX 5700 XT (RDNA1 / Navi 10, `1002:731f`, 8 GiB VRAM), Windows 11 Pro (build 26300),
+  Adrenalin 26.12.1 (`Vulkan 1.4.315`)
+- **Runtime capability gating verified:** Adrenalin exposes emulated `VK_KHR_cooperative_matrix` without
+  `bf16` and no `VK_EXT_shader_float8`; `device.cpp` automatically selected `family plain` (0 errors,
+  **15/15 models passed** at 62.9–70.5 dB PSNR, max err 0.3–1.2/255). VCN 2.0 detected `hevc_amf` (8b/10b)
+  and `h264_amf` (8b), no `av1_amf`. CPU AVX2 held-frame detection averaged **0.56–0.62 ms/comparison**
+  (vs **2.04–2.50 ms** on RX 5700 XT GPU `aji_frame_diff` during CPU-encoder runs — **~4x faster**).
+- **Test clip:** 240-frame 1920x1080 → 3840x2160 H.264 clip (`bench_1080p_240f.mp4`, 70/240 = 29.2% held).
+
+Pure GPU model-only (`aji_vk_model_test`, `vk-plain`, 1920x1080 → 3840x2160, 20 iters):
+
+| Model | Architecture | ms / frame | FPS | VRAM (MB) | vs FP32 Ref PSNR | Max Err (8b) | Status |
+|---|---|---:|---:|---:|---:|---:|---|
+| `2x_AnimeJaNai_HD_V3_SuperUltraCompact` | 10 kernels, 24→32 ch, d2s 2 | 72.27 | 13.8 | 313 | 70.5 dB | 0.4 | PASS |
+| `best_compact32n8_p3_hybrid_fp32` | 10 kernels, 32 ch, d2s 2 | 76.44 | 13.1 | 313 | 70.4 dB | 0.3 | PASS |
+| `2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16` | 18 kernels, 48 ch, unshuf 2, d2s 4 | 86.38 | 11.6 | 345 | 63.8 dB | 0.9 | PASS |
+| `2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16` | 18 kernels, 48 ch, unshuf 2, d2s 4 | 88.28 | 11.3 | 345 | 63.0 dB | 1.2 | PASS |
+| `temporalfix_s1_v1.1_op18_fp16` | TemporalFix, 7 frames, 96/64/48 ch | 107.65 | 9.3 | 786 | — | — | PASS |
+| `temporalfix_s3_v1_op18_fp16` | TemporalFix, 7 frames, 96/64/48 ch | 108.85 | 9.2 | 786 | — | — | PASS |
+| `temporalfix_s2_v1_op18_fp16` | TemporalFix, 7 frames, 96/64/48 ch | 109.19 | 9.2 | 786 | — | — | PASS |
+| `2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16` | 27 kernels, 64 ch, unshuf 2, d2s 4 | 216.17 | 4.6 | 441 | 62.9 dB | 1.2 | PASS |
+| `2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16` | 27 kernels, 64 ch, unshuf 2, d2s 4 | 216.87 | 4.6 | 441 | 63.3 dB | 1.2 | PASS |
+| `2x_AnimeJaNai_V2_UltraCompact_fp16` | 10 kernels, 64 ch, d2s 2 | 299.05 | 3.3 | 566 | 69.2 dB | 0.5 | PASS |
+| `2x_AnimeJaNai_HD_V3_UltraCompact` | 10 kernels, 64 ch, d2s 2 | 303.01 | 3.3 | 566 | 70.0 dB | 0.4 | PASS |
+| `2x_AnimeJaNai_HD_V3_Compact` | 18 kernels, 64 ch, d2s 2 | 547.86 | 1.8 | 567 | 69.6 dB | 0.5 | PASS |
+| `2x_AnimeJaNai_SD_V1beta34_Compact` | 18 kernels, 64 ch, d2s 2 | 553.26 | 1.8 | 567 | 65.9 dB | 0.9 | PASS |
+| `2x_AnimeJaNai_V2_Compact_36k` | 18 kernels, 64 ch, d2s 2 | 554.08 | 1.8 | 567 | 68.1 dB | 0.6 | PASS |
+| `2x_AnimeJaNai_SD_V1beta34_Compact_1x3xHxW_dyn-HW_strong_fp16_op21_dynamo` | 18 kernels, 64 ch, d2s 2 | 558.25 | 1.8 | 567 | 65.9 dB | 0.9 | PASS |
+
+All supported encoders on RX 5700 XT + i5-11400F (model: `best_compact32n8_p3_hybrid_fp32`, 1080p → 4K):
+
+| Encoder & Preset | Pixel Format | Engine | Sustained FPS | Wall Time (s) | Size (MB) | Held Reused |
+|---|---|---|---:|---:|---:|---|
+| `hevc_amf` 10b balanced (`reuse ON`) | `yuv420p10` | Vulkan plain | **17.76** | 17.56 | 33.52 | 70/240 (29.2%) |
+| `hevc_amf` 10b quality (`reuse ON`) | `yuv420p10` | Vulkan plain | **17.55** | 14.79 | 32.98 | 70/240 (29.2%) |
+| `hevc_amf` 10b speed (`reuse ON`) | `yuv420p10` | Vulkan plain | **17.53** | 14.74 | 33.50 | 70/240 (29.2%) |
+| `hevc_amf` 10b balanced (`reuse OFF`) | `yuv420p10` | Vulkan plain | **12.36** | 20.49 | 33.71 | — |
+| `hevc_amf` 8b balanced (`reuse ON`) | `yuv420p` | Vulkan plain | **17.44** | 14.96 | 33.98 | 70/240 (29.2%) |
+| `h264_amf` 8b balanced (`reuse ON`) | `yuv420p` | Vulkan plain | **17.40** | 14.92 | 35.01 | 70/240 (29.2%) |
+| `h264_amf` 8b speed (`reuse ON`) | `yuv420p` | Vulkan plain | **17.39** | 14.92 | 35.43 | 70/240 (29.2%) |
+| `libsvtav1` 10b preset 10 (CPU, `reuse ON`) | `yuv420p10` | Vulkan plain | **15.19** | 17.92 | 16.61 | 70/240 (29.2%) |
+| `libsvtav1` 10b preset 8 (CPU, `reuse ON`) | `yuv420p10` | Vulkan plain | **14.66** | 18.22 | 19.20 | 70/240 (29.2%) |
+| `libx264` 8b fast (CPU, `reuse ON`) | `yuv420p` | Vulkan plain | **13.74** | 18.84 | 28.86 | 70/240 (29.2%) |
+| `libx265` 10b fast (CPU, `reuse ON`) | `yuv420p10` | Vulkan plain | **8.50** | 29.59 | 22.14 | 70/240 (29.2%) |
+
+All upscaling models end-to-end on RX 5700 XT (`hevc_amf -quality balanced -rc cqp -qp_i 20 -qp_p 20`, `yuv420p10`):
+
+| Model | Engine | `reuse OFF` FPS | `reuse ON` FPS | Speedup (`reuse ON`) |
+|---|---|---:|---:|---:|
+| `best_compact32n8_p3_hybrid_fp32` *(Stock DirectML)* | DirectML | 11.83 | — | 1.00x (DML baseline) |
+| `best_compact32n8_p3_hybrid_fp32` *(Tuned Vulkan)* | Vulkan plain | 12.26–12.30 | **17.44–17.76** | **1.50x vs DML** |
+| `2x_AnimeJaNai_HD_V3_SuperUltraCompact` | Vulkan plain | 12.69 | **18.01** | 1.42x |
+| `2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16` | Vulkan plain | 10.73 | **15.32** | 1.43x |
+| `2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16` | Vulkan plain | 10.71 | **15.18** | 1.42x |
+| `2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16` | Vulkan plain | 4.47 | **6.31** | 1.41x |
+| `2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16` | Vulkan plain | 4.44 | **6.28** | 1.41x |
+| `2x_AnimeJaNai_V2_UltraCompact_fp16` | Vulkan plain | 3.44 | **4.87** | 1.42x |
+| `2x_AnimeJaNai_HD_V3_UltraCompact` | Vulkan plain | 3.42 | **4.85** | 1.42x |
+| `2x_AnimeJaNai_V2_Compact_36k` | Vulkan plain | 1.80 | **2.55** | 1.42x |
+| `2x_AnimeJaNai_SD_V1beta34_Compact` | Vulkan plain | 1.80 | **2.55** | 1.42x |
+| `2x_AnimeJaNai_SD_V1beta34_Compact_1x3xHxW_dyn-HW_strong_fp16_op21_dynamo` | Vulkan plain | 1.80 | **2.55** | 1.42x |
+| `2x_AnimeJaNai_HD_V3_Compact` | Vulkan plain | 1.80 | **2.53** | 1.41x |

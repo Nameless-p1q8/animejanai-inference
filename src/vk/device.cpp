@@ -30,18 +30,20 @@ bool has_ext(VkPhysicalDevice p, const char *name)
 
 // Features both families need, and the ones each adds.
 struct Features {
+    VkPhysicalDeviceShaderFloat8FeaturesEXT f8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    void chain(bool with_cm)
+    void chain(bool with_cm, bool with_f8 = false)
     {
         f2.pNext = &f11;
         f11.pNext = &f12;
         f12.pNext = &f13;
         f13.pNext = with_cm ? &cm : nullptr;
-        cm.pNext = nullptr;
+        cm.pNext = (with_cm && with_f8) ? &f8 : nullptr;
+        f8.pNext = nullptr;
     }
 };
 
@@ -91,7 +93,8 @@ DeviceInfo probe(VkPhysicalDevice p, uint32_t index)
     }
     Features f;
     const bool cm_ext = has_ext(p, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR;
-    f.chain(cm_ext);
+    const bool f8_ext = has_ext(p, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+    f.chain(cm_ext, f8_ext);
     vkGetPhysicalDeviceFeatures2(p, &f.f2);
     // core: what every family needs; base: what the subgroup families (cm16, sg16) add
     std::string core;
@@ -160,6 +163,10 @@ DeviceInfo probe(VkPhysicalDevice p, uint32_t index)
         else if (!std::strcmp(e, "sg16")) d.family = d.sg16 ? Family::SG16 : Family::None;
         else if (!std::strcmp(e, "plain")) d.family = d.plain ? Family::PLAIN : Family::None;
     }
+    const char *fp8_env = std::getenv("AJI_VK_FP8");
+    const bool fp8_allowed = !(fp8_env && !std::strcmp(fp8_env, "0"));
+    d.cm16_fp8 = d.family == Family::CM16 && fp8_allowed && d.cm16_col_b && f8_ext && f.f8.shaderFloat8 &&
+                 f.f8.shaderFloat8CooperativeMatrix && f.f12.storageBuffer8BitAccess;
     (void)kVendorIntel;
     return d;
 }
@@ -392,8 +399,10 @@ std::unique_ptr<Device> Device::create(int index, const uint8_t *luid, std::stri
     qci.pQueuePriorities = &prio;
     Features f;
     const bool cm = in.family == Family::CM16;
-    f.chain(cm);
+    const bool f8 = cm && in.cm16_fp8;
+    f.chain(cm, f8);
     f.f11.storageBuffer16BitAccess = VK_TRUE;
+    f.f12.storageBuffer8BitAccess = f8 ? VK_TRUE : VK_FALSE;
     f.f12.shaderFloat16 = VK_TRUE;
     f.f12.vulkanMemoryModel = cm ? VK_TRUE : VK_FALSE;
     f.f12.vulkanMemoryModelDeviceScope = cm ? VK_TRUE : VK_FALSE;
@@ -403,8 +412,11 @@ std::unique_ptr<Device> Device::create(int index, const uint8_t *luid, std::stri
     f.f13.synchronization2 = VK_TRUE;
     f.f12.timelineSemaphore = VK_TRUE;  // required by Vulkan 1.3
     f.cm.cooperativeMatrix = cm ? VK_TRUE : VK_FALSE;
+    f.f8.shaderFloat8 = f8 ? VK_TRUE : VK_FALSE;
+    f.f8.shaderFloat8CooperativeMatrix = f8 ? VK_TRUE : VK_FALSE;
     std::vector<const char *> exts;
     if (cm) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    if (f8) exts.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
 #ifdef _WIN32
     d->interop_ = has_ext(d->phys_, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
                   has_ext(d->phys_, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME) && vkGetMemoryWin32HandlePropertiesKHR &&
@@ -583,8 +595,11 @@ std::unique_ptr<Device> Device::create_external(const ExternalDevice &e, std::st
         in.cm16 = false;
         in.cm16_acc32 = false;
         in.cm16_col_b = false;
+        in.cm16_fp8 = false;
         in.cm16_why = "cooperative matrices (with subgroup size control and the memory model) not enabled on the caller's device";
     }
+    if (in.cm16_fp8 && !has(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME))
+        in.cm16_fp8 = false;
     if (in.family == Family::CM16 && !in.cm16) in.family = in.sg16 ? Family::SG16 : in.plain ? Family::PLAIN : Family::None;
     if (in.family == Family::SG16 && !in.sg16) in.family = in.plain ? Family::PLAIN : Family::None;
     if (in.family == Family::PLAIN && !in.plain) in.family = Family::None;

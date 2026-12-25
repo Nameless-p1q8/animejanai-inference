@@ -128,10 +128,9 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
         if (t >= 0 && t < (int)L.buffer.size() && L.buffer[t] >= 0) return e->owned_[fbuf[L.buffer[t]]].buf;
         return dev.dummy();
     };
-    auto upload = [&](const std::vector<uint16_t> &h, VkBuffer *out) -> bool {
+    auto upload_raw = [&](const void *data, size_t bytes, VkBuffer *out) -> bool {
         Buffer b;
-        const size_t bytes = h.size() * 2;
-        if (!dev.make_buffer(&b, bytes, false, &reason) || !dev.upload(b, h.data(), bytes, &reason)) {
+        if (!dev.make_buffer(&b, bytes, false, &reason) || !dev.upload(b, data, bytes, &reason)) {
             dev.destroy(b);
             return false;
         }
@@ -140,6 +139,9 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
         e->weight_bytes_ += b.size;
         *out = b.buf;
         return true;
+    };
+    auto upload = [&](const std::vector<uint16_t> &h, VkBuffer *out) -> bool {
+        return upload_raw(h.data(), h.size() * 2, out);
     };
     // norm: a step reading the normalized model input, whose mean and scale follow the bias
     auto upload_conv = [&](const PlanWeights &pw, int cin_pad, int cout_pad, VkBuffer *w, VkBuffer *bias, VkBuffer *slope,
@@ -159,6 +161,132 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
         return true;
     };
 
+    // On AMD RDNA4+ (VK_EXT_shader_float8), run Compact-style chains (>= 4 plain body convs,
+    // no attention gates or pixel-unshuffle) in packed FP8 (E4M3) hardware WMMA (2x FP16
+    // throughput, half feature memory) and fuse consecutive 32-ch body pairs in LDS.
+    // Set AJI_VK_FP8=2 to force FP8 on gated/unshuffled models too; AJI_VK_FP8=0 disables it.
+    const int nfeat = (int)plan.channels.size();
+    std::vector<bool> tensor_fp8(nfeat, false);
+    std::vector<int> src_readers(nfeat, 0);
+    if (dev.info().cm16_fp8) {
+        const char *fp8_env = std::getenv("AJI_VK_FP8");
+        const bool force_all = fp8_env && std::strcmp(fp8_env, "2") == 0;
+        int plain_body_count = 0;
+        bool has_gate = false;
+        std::vector<bool> prod_ok(nfeat, false), non_fp8_read(nfeat, false);
+        auto is_fp8_width = [](int c) { return c == 32 || c == 48 || c == 64; };
+        for (size_t i = 0; i < plan.steps.size(); i++) {
+            const PlanStep &p = plan.steps[i];
+            if (p.kind == PlanStep::CONCAT) {
+                for (int k = 0; k < p.nsrc && k < 4; k++)
+                    if (p.srcs[k] >= 0) non_fp8_read[p.srcs[k]] = true;
+                continue;
+            }
+            if (p.gate != 0) has_gate = true;
+            const int ci = L.cin_pad[i], co = L.cout_pad[i];
+            const bool is_head = (p.in == 1 || p.in == 2) && p.out == 0 && p.gate == 0 && p.act >= 0 && p.act <= 2 &&
+                                 ci == 16 && is_fp8_width(co);
+            const bool is_body = p.in == 0 && p.out == 0 && p.gate == 0 && p.act >= 0 && p.act <= 3 &&
+                                 ci == co && is_fp8_width(ci);
+            if (is_body) plain_body_count++;
+            if (p.dst >= 0 && (is_head || is_body)) prod_ok[p.dst] = true;
+            if (p.resid >= 0) non_fp8_read[p.resid] = true;
+            if (p.src >= 0) {
+                if (is_body) src_readers[p.src]++;
+                else non_fp8_read[p.src] = true;
+            }
+        }
+        if (force_all || (!has_gate && plan.unshuffle == 1 && plain_body_count >= 4)) {
+            for (int t = 0; t < nfeat; t++) tensor_fp8[t] = prod_ok[t] && !non_fp8_read[t] && src_readers[t] > 0;
+        }
+    }
+
+    // Decide 2-layer FP8 C=32 fusions up front and re-color feature buffers so a fused step
+    // never aliases its input and output (in a 2-buffer ping-pong layout, step i's src and
+    // step i+1's dst share the same buffer before fusion!).
+    std::vector<bool> fuse_pair(plan.steps.size(), false);
+    bool any_fused = false;
+    if (dev.info().cm16_fp8) {
+        for (size_t i = 0; i + 1 < plan.steps.size(); i++) {
+            const PlanStep &p = plan.steps[i], &p2 = plan.steps[i + 1];
+            if (p.kind == PlanStep::CONV && p2.kind == PlanStep::CONV &&
+                p.in == 0 && p.out == 0 && p.gate == 0 && (p.act == 1 || p.act == 2) &&
+                p2.in == 0 && p2.out == 0 && p2.gate == 0 && p2.act == p.act &&
+                L.cin_pad[i] == 32 && L.cout_pad[i] == 32 && L.cin_pad[i + 1] == 32 && L.cout_pad[i + 1] == 32 &&
+                p.src >= 0 && tensor_fp8[p.src] && p.dst >= 0 && p2.src == p.dst &&
+                src_readers[p.dst] == 1 && tensor_fp8[p.dst]) {
+                fuse_pair[i] = true;
+                any_fused = true;
+                i++;
+            }
+        }
+    }
+    std::vector<int> tbuf = L.buffer;
+    if (any_fused) {
+        // Re-assign feature buffer indices on the post-fusion step graph using greedy liveness.
+        struct FStep { std::vector<int> reads; int dst = -1; };
+        std::vector<FStep> fsteps;
+        for (size_t i = 0; i < plan.steps.size(); i++) {
+            const PlanStep &p = plan.steps[i];
+            FStep fs;
+            if (fuse_pair[i]) {
+                fs.reads.push_back(p.src);
+                fs.dst = plan.steps[i + 1].dst;
+                i++;
+            } else if (p.kind == PlanStep::CONCAT) {
+                for (int k = 0; k < p.nsrc && k < 4; k++)
+                    if (p.srcs[k] >= 0) fs.reads.push_back(p.srcs[k]);
+                fs.dst = p.dst;
+            } else {
+                if (p.src >= 0) fs.reads.push_back(p.src);
+                if (p.resid >= 0) fs.reads.push_back(p.resid);
+                fs.dst = p.dst;
+            }
+            fsteps.push_back(std::move(fs));
+        }
+        std::vector<int> last_read(nfeat, -1);
+        for (int si = 0; si < (int)fsteps.size(); si++)
+            for (int r : fsteps[si].reads) last_read[r] = si;
+        std::fill(tbuf.begin(), tbuf.end(), -1);
+        std::vector<size_t> bsize = L.buffer_bytes;
+        std::vector<bool> in_use(bsize.size(), false);
+        for (int si = 0; si < (int)fsteps.size(); si++) {
+            const int dst = fsteps[si].dst;
+            if (dst >= 0) {
+                const size_t need = (size_t)L.H * L.W * (size_t)((plan.channels[dst] + 15) & ~15) * 2;
+                int pick = -1;
+                for (size_t b = 0; b < bsize.size(); b++) {
+                    if (!in_use[b] && bsize[b] >= need) {
+                        bool conflict = false;
+                        for (int r : fsteps[si].reads)
+                            if (tbuf[r] == (int)b) conflict = true;
+                        if (!conflict) { pick = (int)b; break; }
+                    }
+                }
+                if (pick < 0) {
+                    Buffer nb;
+                    if (!dev.make_buffer(&nb, need + kSlack, false, &reason)) return fail("feature buffer: " + reason);
+                    pick = (int)fbuf.size();
+                    fbuf.push_back((int)e->owned_.size());
+                    e->owned_.push_back(nb);
+                    e->bytes_ += nb.size;
+                    bsize.push_back(need);
+                    in_use.push_back(false);
+                }
+                tbuf[dst] = pick;
+                in_use[pick] = true;
+            }
+            for (int r : fsteps[si].reads)
+                if (last_read[r] == si && tbuf[r] >= 0) in_use[tbuf[r]] = false;
+        }
+    }
+    auto tensor_mapped = [&](int t) -> VkBuffer {
+        if (t == kModelInput) return e->in_.buf;
+        if (t == kModelOutput) return e->out_.buf;
+        if (t >= 0 && t < (int)tbuf.size() && tbuf[t] >= 0) return e->owned_[fbuf[tbuf[t]]].buf;
+        return dev.dummy();
+    };
+
     mark("feature buffers");
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)(plan.steps.size() * Device::kBindings)};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -176,8 +304,8 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
         if (p.kind == PlanStep::CONCAT) {
             st.concat = true;
             if (!concat_dispatch(dev, p.c, p.nsrc, &st.disp[0], &reason)) return fail("concat: " + reason);
-            for (int k = 0; k < p.nsrc && k < 4; k++) b[k] = tensor(p.srcs[k]);
-            b[4] = tensor(p.dst);
+            for (int k = 0; k < p.nsrc && k < 4; k++) b[k] = tensor_mapped(p.srcs[k]);
+            b[4] = tensor_mapped(p.dst);
             if (!upload_conv(p.w, L.cin_pad[i], L.cout_pad[i], &b[5], &b[6], nullptr)) return fail("weights: " + reason);
         } else {
             ConvKey k;
@@ -187,24 +315,90 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
             k.act = p.act;
             k.gate = p.gate;
             k.out = p.out;
-            st.nvar = 0;
-            std::string first;
-            for (int v = 0; v < kConvVariants; v++) {
-                std::string w;
-                if (conv_dispatch(dev, k, v, &st.disp[st.nvar], &w)) st.nvar++;
-                else if (first.empty()) first = w;
+            const bool src_fp8 = p.src >= 0 && tensor_fp8[p.src];
+            const bool dst_fp8 = p.dst >= 0 && tensor_fp8[p.dst];
+            const bool is_head_fp8 = dev.info().cm16_fp8 && (p.in == 1 || p.in == 2) && p.out == 0 && p.gate == 0 && dst_fp8;
+            const bool is_body_fp8 = dev.info().cm16_fp8 && p.in == 0 && p.out == 0 && p.gate == 0 &&
+                                     k.cinp == k.coutp && (src_fp8 || dst_fp8);
+            bool did_fused2 = false;
+            if (fuse_pair[i]) {
+                const PlanStep &p2 = plan.steps[i + 1];
+                const bool dst2_fp8 = p2.dst >= 0 && tensor_fp8[p2.dst];
+                std::string fw;
+                if (tensor_mapped(p.src) != tensor_mapped(p2.dst) &&
+                    fused2_fp8_dispatch(dev, p.act, dst2_fp8, e->W_, &st.disp[0], &fw)) {
+                    st.nvar = 1;
+                    b[0] = tensor_mapped(p.src);
+                    b[2] = tensor_mapped(p2.dst);
+                    std::vector<uint8_t> w1, w2;
+                    std::vector<float> prm1, prm2;
+                    pack_weights_fp8(p.w.w.data(), p.w.bias.data(), p.w.taps, p.w.cin, 32, p.w.cout, 32,
+                                     kFp8ActScale, kFp8ActScale, &w1, &prm1);
+                    pack_weights_fp8(p2.w.w.data(), p2.w.bias.data(), p2.w.taps, p2.w.cin, 32, p2.w.cout, 32,
+                                     kFp8ActScale, dst2_fp8 ? kFp8ActScale : 1.0f, &w2, &prm2);
+                    w1.insert(w1.end(), w2.begin(), w2.end());
+                    std::vector<float> prm(192, 0.0f);
+                    for (int c = 0; c < 32; c++) {
+                        prm[c] = prm1[c];
+                        prm[32 + c] = prm1[32 + c];
+                        if (p.act == 2 && c < (int)p.w.slope.size()) prm[64 + c] = p.w.slope[c];
+                        prm[96 + c] = prm2[c];
+                        prm[128 + c] = prm2[32 + c];
+                        if (p2.act == 2 && c < (int)p2.w.slope.size()) prm[160 + c] = p2.w.slope[c];
+                    }
+                    if (!upload_raw(w1.data(), w1.size(), &b[3]) ||
+                        !upload_raw(prm.data(), prm.size() * sizeof(float), &b[4]))
+                        return fail("fp8 fused2 weights: " + reason);
+                    did_fused2 = true;
+                    i++;
+                }
             }
-            if (st.nvar == 0) return fail("conv " + std::to_string(p.cin) + "->" + std::to_string(p.cout) + ": " + first);
-            b[0] = tensor(p.src);
-            b[1] = tensor(p.resid);
-            b[2] = tensor(p.dst);
-            st.has_resid = p.resid != -1;
-            st.in_norm = p.in_norm && p.in != (int)ajinative::Input::NHWC;
-            st.out_clamp = p.out_clamp && p.out != (int)ajinative::Output::NHWC;
-            if (!upload_conv(p.w, k.cinp, k.coutp, &b[3], &b[4], &b[5], st.in_norm ? &p : nullptr)) return fail("weights: " + reason);
-            if (p.gate == (int)ajinative::Gate::Tanh1x1 &&
-                !upload_conv(p.att, p.att.cin, p.att.cout, &b[6], &b[7], nullptr))
-                return fail("attention weights: " + reason);
+            if (did_fused2) {
+                // handled above
+            } else if (is_body_fp8) {
+                st.nvar = 0;
+                std::string first;
+                for (int v = 0; v < kConvVariants; v++) {
+                    std::string w;
+                    if (conv_fp8_dispatch(dev, k.cinp, p.act, src_fp8, dst_fp8, v, &st.disp[st.nvar], &w)) st.nvar++;
+                    else if (first.empty()) first = w;
+                }
+                if (st.nvar == 0) return fail("fp8 conv " + std::to_string(p.cin) + "->" + std::to_string(p.cout) + ": " + first);
+                b[0] = tensor_mapped(p.src);
+                b[2] = tensor_mapped(p.dst);
+                std::vector<uint8_t> w8;
+                std::vector<float> prm;
+                pack_weights_fp8(p.w.w.data(), p.w.bias.data(), p.w.taps, p.w.cin, k.cinp, p.w.cout, k.coutp,
+                                 kFp8ActScale, dst_fp8 ? kFp8ActScale : 1.0f, &w8, &prm);
+                if (!upload_raw(w8.data(), w8.size(), &b[3]) ||
+                    !upload_raw(prm.data(), prm.size() * sizeof(float), &b[4]))
+                    return fail("fp8 weights: " + reason);
+                if (p.act == 2 && !p.w.slope.empty()) {
+                    const std::vector<float> sl = pack_vector_f32(p.w.slope.data(), p.w.cout, k.coutp);
+                    if (!upload_raw(sl.data(), sl.size() * sizeof(float), &b[5])) return fail("fp8 slope: " + reason);
+                }
+            } else {
+                st.nvar = 0;
+                std::string first;
+                for (int v = 0; v < kConvVariants; v++) {
+                    std::string w;
+                    const bool ok = is_head_fp8 ? conv_head_fp8_dispatch(dev, k, v, &st.disp[st.nvar], &w)
+                                                : conv_dispatch(dev, k, v, &st.disp[st.nvar], &w);
+                    if (ok) st.nvar++;
+                    else if (first.empty()) first = w;
+                }
+                if (st.nvar == 0) return fail("conv " + std::to_string(p.cin) + "->" + std::to_string(p.cout) + ": " + first);
+                b[0] = tensor_mapped(p.src);
+                b[1] = tensor_mapped(p.resid);
+                b[2] = tensor_mapped(p.dst);
+                st.has_resid = p.resid != -1;
+                st.in_norm = p.in_norm && p.in != (int)ajinative::Input::NHWC;
+                st.out_clamp = p.out_clamp && p.out != (int)ajinative::Output::NHWC;
+                if (!upload_conv(p.w, k.cinp, k.coutp, &b[3], &b[4], &b[5], st.in_norm ? &p : nullptr)) return fail("weights: " + reason);
+                if (p.gate == (int)ajinative::Gate::Tanh1x1 &&
+                    !upload_conv(p.att, p.att.cin, p.att.cout, &b[6], &b[7], nullptr))
+                    return fail("attention weights: " + reason);
+            }
         }
         VkDescriptorSetAllocateInfo dsa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dsa.descriptorPool = e->pool_;
@@ -337,7 +531,7 @@ void Executor::record_step(VkCommandBuffer cb, const Step &st, int v, int W, int
         pc[1] = W;
         pc[2] = (st.has_resid ? 1 : 0) | (st.out_clamp ? 2 : 0);
         pc[3] = st.in_norm ? 1 : 0;
-        gx = (uint32_t)((W + 15) / 16);
+        gx = (uint32_t)((W + d.tile_w - 1) / d.tile_w);
         gy = (uint32_t)((H + d.tile_h - 1) / d.tile_h);
     }
     vkCmdPushConstants(cb, dev_.pipeline_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);

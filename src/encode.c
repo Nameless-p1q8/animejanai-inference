@@ -40,6 +40,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+#include <immintrin.h>
+#include <intrin.h>
+#endif
 
 #ifdef AJI_ENCODE_NO_CUDA
 /* Built with AJI_CUDA=OFF (Vulkan / DirectML only): no CUDA SDK headers or
@@ -380,6 +384,7 @@ typedef struct {
     AVFrame  *in_ref;    /* decoded input kept alive across the async infer */
     uint64_t  ticket;
     int64_t   pts;       /* output PTS in the video stream time_base */
+    int       held;      /* 1 = held-frame reuse (exact repeat of anchor) */
 } slot;
 
 /* held-frame reuse: a decoded frame waiting for its decision, and what
@@ -621,10 +626,51 @@ typedef struct {
     int              hq_head, hq_n;
     int              reuse_lag;      /* frames decided this many frames late */
     uint64_t         held_id;        /* the next source frame's id */
+
+    /* AV1 zero-cost held-frame bypass (show_existing_frame OBU injection) */
+    int              av1_skip_en;    /* 1 = emit 5-byte show_existing_frame for held frames */
+    int              av1_seq_ok;     /* Sequence Header parsed */
+    int              av1_reduced_still;
+    int              av1_dec_model;
+    int              av1_frame_id_present;
+    int              av1_id_len;
+    int              av1_order_hint_bits;
+    int              av1_force_sct;
+    int              av1_force_imv;
+    int              av1_has_anchor;
+    int64_t          av1_anchor_pts; /* raw PTS of last real frame sent to encoder */
+    int64_t          av1_emit_pts;   /* raw PTS of last real packet written to muxer */
+    int              av1_emit_ok;    /* last written real packet supports show_existing_frame */
+    int              av1_emit_slot;  /* refresh slot (0..7) of last written real packet */
+    uint32_t         av1_emit_id;    /* current_frame_id of last written real packet */
+    int64_t          av1_skipped;    /* total frames bypassed via show_existing_frame */
+    struct { int64_t anchor_pts; int64_t held_pts; } av1_q[1024];
+    int              av1_q_head, av1_q_n;
+
+    /* Persistent 4-slot D3D11 staging texture ring for zero-swscale AVX2
+     * planar YUV420P/YUV420P10LE -> NV12/P010LE uploads */
+    void            *d3d11_stage[4];
+    int              d3d11_stage_fmt, d3d11_stage_w, d3d11_stage_h;
+    int              d3d11_stage_idx;
+
+    /* CPU AVX2 pre-upload held-frame detector (decides before to_device(),
+     * skipping swscale, PCIe upload, D3D11 copy, D3D11 mark, and GPU diff) */
+    int              cpu_held_en;
+    AVFrame         *cpu_hq[4];
+    uint64_t         cpu_hq_id[4];
+    int              cpu_hq_head, cpu_hq_n;
+    AVFrame         *cpu_anchor;
+    int              cpu_skip_run;
+    int              cpu_next_known;
+    uint64_t         cpu_next_id;
+    float            cpu_next_d, cpu_next_fade;
+    int64_t          cpu_seen, cpu_reused, cpu_cmps, cpu_cmp_us;
 } enc_ctx;
 
 /* forward decls */
+static int cpu_has_avx2(void);
 static int emit_output(enc_ctx *c, AVFrame *cuda_out, int64_t pts);
+static int emit_output_ex(enc_ctx *c, AVFrame *cuda_out, int64_t pts, int held);
 static int drain_encoder(enc_ctx *c, int flush);
 
 /* ---- decoder: force NVDEC's CUDA output format --------------------------- */
@@ -1346,15 +1392,26 @@ static int codec_has_hw(const AVCodec *codec, enum AVHWDeviceType type)
 
 static int open_decoder(enc_ctx *c)
 {
-    /* deinterlacing filters run on the CPU: decode there too */
+    /* deinterlacing filters run on the CPU: decode there too.
+     * AMD VCN shares a single media block between D3D11VA decode and AMF
+     * encode: decoding <=1080p on VCN steals 10-26% of 4K av1_amf throughput,
+     * while multi-threaded CPU decode runs at 500-1000+ fps and leaves VCN
+     * 100% dedicated to encoding. Set AJI_AMF_HWDEC=1 or --decoder nvdec to
+     * force D3D11VA. */
     const int use_d3d11 =
 #ifdef _WIN32
         c->dml != 0;
 #else
         0;
 #endif
+    const char *amf_hw = getenv("AJI_AMF_HWDEC");
+    const int offload_amf_dec = use_d3d11 && is_amf(c->o.vcodec) &&
+                                c->o.decoder == DEC_AUTO &&
+                                c->src_w <= 1920 && c->src_h <= 1080 &&
+                                !(amf_hw && !strcmp(amf_hw, "1"));
     const int want_hw = (c->o.decoder != DEC_CPU) && !c->o.no_zerocopy &&
-                        !c->vk && !c->dgraph && (use_d3d11 || !c->dml);
+                        !c->vk && !c->dgraph && !offload_amf_dec &&
+                        (use_d3d11 || !c->dml);
     if (!want_hw)
         return open_cpu_decoder(c);
     const enum AVHWDeviceType hwt = use_d3d11 ? AV_HWDEVICE_TYPE_D3D11VA
@@ -2125,6 +2182,191 @@ static void pad_edges(AVFrame *f, int w, int h)
     }
 }
 
+#ifdef _WIN32
+static void d3d11_stage_free(enc_ctx *c)
+{
+    for (int i = 0; i < 4; i++) {
+        if (c->d3d11_stage[i]) {
+            ID3D11Texture2D_Release((ID3D11Texture2D *)c->d3d11_stage[i]);
+            c->d3d11_stage[i] = NULL;
+        }
+    }
+    c->d3d11_stage_fmt = AV_PIX_FMT_NONE;
+    c->d3d11_stage_w = c->d3d11_stage_h = 0;
+}
+
+/* Pack planar YUV420P -> NV12 or YUV420P10LE -> P010LE (or copy NV12/P010LE)
+ * directly into a mapped 4-slot D3D11 staging ring and CopySubresourceRegion
+ * to dev, bypassing libswscale + intermediate AVFrame allocation.
+ * Returns 1 if uploaded, 0 to fall back to swscale + av_hwframe_transfer_data. */
+static int d3d11_upload_fast(enc_ctx *c, const AVFrame *src,
+                             enum AVPixelFormat sw, AVFrame *dev)
+{
+    if (!c->dml || c->sq_before || src->width != c->src_w || src->height != c->src_h)
+        return 0;
+    const int sfmt = src->format;
+    const int is_nv12_out = (sw == AV_PIX_FMT_NV12) &&
+        (sfmt == AV_PIX_FMT_YUV420P || sfmt == AV_PIX_FMT_YUVJ420P || sfmt == AV_PIX_FMT_NV12);
+    const int is_p010_out = (sw == AV_PIX_FMT_P010LE) &&
+        (sfmt == AV_PIX_FMT_YUV420P10LE || sfmt == AV_PIX_FMT_P010LE);
+    if (!is_nv12_out && !is_p010_out)
+        return 0;
+
+    AVHWDeviceContext *dc = (AVHWDeviceContext *)c->hw_device->data;
+    AVD3D11VADeviceContext *dx = (AVD3D11VADeviceContext *)dc->hwctx;
+    const int w = c->src_w, h = c->src_h;
+
+    if (!c->d3d11_stage[0] || c->d3d11_stage_fmt != (int)sw ||
+        c->d3d11_stage_w != w || c->d3d11_stage_h != h) {
+        d3d11_stage_free(c);
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof td);
+        td.Width = (UINT)w;
+        td.Height = (UINT)h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = is_p010_out ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        for (int i = 0; i < 4; i++) {
+            ID3D11Texture2D *tex = NULL;
+            if (FAILED(ID3D11Device_CreateTexture2D(dx->device, &td, NULL, &tex))) {
+                d3d11_stage_free(c);
+                return 0;
+            }
+            c->d3d11_stage[i] = tex;
+        }
+        c->d3d11_stage_fmt = (int)sw;
+        c->d3d11_stage_w = w;
+        c->d3d11_stage_h = h;
+    }
+
+    ID3D11Texture2D *stage = (ID3D11Texture2D *)c->d3d11_stage[c->d3d11_stage_idx++ & 3];
+    D3D11_MAPPED_SUBRESOURCE map;
+    dx->lock(dx->lock_ctx);
+    HRESULT hr = ID3D11DeviceContext_Map(dx->device_context, (ID3D11Resource *)stage,
+                                         0, D3D11_MAP_WRITE, 0, &map);
+    if (FAILED(hr)) {
+        dx->unlock(dx->lock_ctx);
+        return 0;
+    }
+
+    uint8_t *dst_y = (uint8_t *)map.pData;
+    const size_t dp = (size_t)map.RowPitch;
+    uint8_t *dst_uv = dst_y + (size_t)h * dp;
+    const int avx2 = cpu_has_avx2();
+
+    if (is_nv12_out) {
+        const uint8_t *sy = src->data[0];
+        const int spy = src->linesize[0];
+        if ((size_t)spy == dp && dp == (size_t)w) {
+            memcpy(dst_y, sy, (size_t)w * (size_t)h);
+        } else {
+            for (int y = 0; y < h; y++)
+                memcpy(dst_y + (size_t)y * dp, sy + (size_t)y * spy, (size_t)w);
+        }
+        const int ch = h / 2, cw = w / 2;
+        if (sfmt == AV_PIX_FMT_NV12) {
+            const uint8_t *suv = src->data[1];
+            const int spuv = src->linesize[1];
+            for (int y = 0; y < ch; y++)
+                memcpy(dst_uv + (size_t)y * dp, suv + (size_t)y * spuv, (size_t)w);
+        } else {
+            const uint8_t *su = src->data[1], *sv = src->data[2];
+            const int spu = src->linesize[1], spv = src->linesize[2];
+            for (int y = 0; y < ch; y++) {
+                const uint8_t *ru = su + (size_t)y * spu;
+                const uint8_t *rv = sv + (size_t)y * spv;
+                uint8_t *duv = dst_uv + (size_t)y * dp;
+                int x = 0;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+                if (avx2) {
+                    for (; x + 32 <= cw; x += 32) {
+                        const __m256i u = _mm256_loadu_si256((const __m256i *)(ru + x));
+                        const __m256i v = _mm256_loadu_si256((const __m256i *)(rv + x));
+                        const __m256i lo = _mm256_unpacklo_epi8(u, v);
+                        const __m256i hi = _mm256_unpackhi_epi8(u, v);
+                        _mm256_storeu_si256((__m256i *)(duv + x * 2),
+                                            _mm256_permute2x128_si256(lo, hi, 0x20));
+                        _mm256_storeu_si256((__m256i *)(duv + x * 2 + 32),
+                                            _mm256_permute2x128_si256(lo, hi, 0x31));
+                    }
+                }
+#endif
+                for (; x < cw; x++) {
+                    duv[x * 2] = ru[x];
+                    duv[x * 2 + 1] = rv[x];
+                }
+            }
+        }
+    } else {
+        const int ch = h / 2, cw = w / 2;
+        if (sfmt == AV_PIX_FMT_P010LE) {
+            const uint8_t *sy = src->data[0], *suv = src->data[1];
+            const int spy = src->linesize[0], spuv = src->linesize[1];
+            for (int y = 0; y < h; y++)
+                memcpy(dst_y + (size_t)y * dp, sy + (size_t)y * spy, (size_t)w * 2);
+            for (int y = 0; y < ch; y++)
+                memcpy(dst_uv + (size_t)y * dp, suv + (size_t)y * spuv, (size_t)w * 2);
+        } else {
+            const uint8_t *sy = src->data[0];
+            const int spy = src->linesize[0];
+            for (int y = 0; y < h; y++) {
+                const uint16_t *ry = (const uint16_t *)(sy + (size_t)y * spy);
+                uint16_t *dy = (uint16_t *)(dst_y + (size_t)y * dp);
+                int x = 0;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+                if (avx2) {
+                    for (; x + 16 <= w; x += 16) {
+                        const __m256i vy = _mm256_loadu_si256((const __m256i *)(ry + x));
+                        _mm256_storeu_si256((__m256i *)(dy + x), _mm256_slli_epi16(vy, 6));
+                    }
+                }
+#endif
+                for (; x < w; x++) dy[x] = (uint16_t)(ry[x] << 6);
+            }
+            const uint8_t *su = src->data[1], *sv = src->data[2];
+            const int spu = src->linesize[1], spv = src->linesize[2];
+            for (int y = 0; y < ch; y++) {
+                const uint16_t *ru = (const uint16_t *)(su + (size_t)y * spu);
+                const uint16_t *rv = (const uint16_t *)(sv + (size_t)y * spv);
+                uint16_t *duv = (uint16_t *)(dst_uv + (size_t)y * dp);
+                int x = 0;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+                if (avx2) {
+                    for (; x + 16 <= cw; x += 16) {
+                        const __m256i u = _mm256_slli_epi16(
+                            _mm256_loadu_si256((const __m256i *)(ru + x)), 6);
+                        const __m256i v = _mm256_slli_epi16(
+                            _mm256_loadu_si256((const __m256i *)(rv + x)), 6);
+                        const __m256i lo = _mm256_unpacklo_epi16(u, v);
+                        const __m256i hi = _mm256_unpackhi_epi16(u, v);
+                        _mm256_storeu_si256((__m256i *)(duv + x * 2),
+                                            _mm256_permute2x128_si256(lo, hi, 0x20));
+                        _mm256_storeu_si256((__m256i *)(duv + x * 2 + 16),
+                                            _mm256_permute2x128_si256(lo, hi, 0x31));
+                    }
+                }
+#endif
+                for (; x < cw; x++) {
+                    duv[x * 2] = (uint16_t)(ru[x] << 6);
+                    duv[x * 2 + 1] = (uint16_t)(rv[x] << 6);
+                }
+            }
+        }
+    }
+
+    ID3D11DeviceContext_Unmap(dx->device_context, (ID3D11Resource *)stage, 0);
+    ID3D11DeviceContext_CopySubresourceRegion(
+        dx->device_context, (ID3D11Resource *)dev->data[0],
+        (UINT)(intptr_t)dev->data[1], 0, 0, 0,
+        (ID3D11Resource *)stage, 0, NULL);
+    dx->unlock(dx->lock_ctx);
+    return 1;
+}
+#endif
+
 /* Hand libaji a device frame in its input format. NVDEC frames already are
  * one (zero-copy); CPU-decoded frames (always, on DirectML), and NVDEC
  * frames in a layout libaji does not read, are repacked on the host and
@@ -2198,6 +2440,19 @@ static AVFrame *to_device(enc_ctx *c, AVFrame *fr)
                       src->format, src->width, src->height);
         pad_edges(padded, src->width, src->height);
         src = padded;
+    }
+    if (!pad && !c->sq_before) {
+#ifdef _WIN32
+        dev = av_frame_alloc();
+        if (dev && av_hwframe_get_buffer(c->src_pool, dev, 0) >= 0 &&
+            d3d11_upload_fast(c, src, sw, dev)) {
+            av_frame_copy_props(dev, fr);
+            av_frame_free(&host);
+            av_frame_free(&fr);
+            return dev;
+        }
+        av_frame_free(&dev);
+#endif
     }
     if (src->format != sw || c->sq_before) {
         const int dw = c->sq_before ? c->src_w : src->width;
@@ -2441,6 +2696,17 @@ static int open_encoder(enc_ctx *c, AVFrame *first)
              "it at this bit depth (aji_encode --probe-encoders lists what "
              "works here)", c->o.vcodec);
     if (r < 0) { AV(r); }
+    /* Enable zero-cost AV1 show_existing_frame held-frame bypass for av1_amf
+     * (IPPP, no B-frames). Set AJI_AV1_SKIP_HELD=0 to disable. */
+    {
+        const char *env_skip = getenv("AJI_AV1_SKIP_HELD");
+        if (!strcmp(c->o.vcodec, "av1_amf") && !c->rife && !c->temporal_r &&
+            c->enc->max_b_frames == 0 && !(env_skip && !strcmp(env_skip, "0"))) {
+            c->av1_skip_en = 1;
+            c->av1_emit_pts = AV_NOPTS_VALUE;
+            c->av1_anchor_pts = AV_NOPTS_VALUE;
+        }
+    }
     return 0;
 fail:
     return -1;
@@ -3236,10 +3502,237 @@ static int nvenc_takes(const enc_ctx *c, const AVFrame *f)
     return fc->sw_format == (c->ten_bit ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12);
 }
 
+/* ---- AV1 zero-cost show_existing_frame OBU bypass ------------------------ */
+
+typedef struct {
+    const uint8_t *p;
+    size_t         bits;
+    size_t         pos;
+} av1_br;
+
+static uint32_t av1_rb(av1_br *b, int n)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++) {
+        if (b->pos >= b->bits) { b->pos = b->bits + 1; return 0; }
+        v = (v << 1) | ((b->p[b->pos >> 3] >> (7 - (b->pos & 7))) & 1u);
+        b->pos++;
+    }
+    return v;
+}
+
+static void av1_skip_uvlc(av1_br *b)
+{
+    int lz = 0;
+    while (b->pos < b->bits && !av1_rb(b, 1)) lz++;
+    if (lz < 32) av1_rb(b, lz);
+}
+
+static int av1_read_leb128(const uint8_t *p, size_t n, size_t *off, size_t *val)
+{
+    size_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        if (*off >= n) return 0;
+        uint8_t byte = p[(*off)++];
+        v |= (size_t)(byte & 0x7f) << (i * 7);
+        if (!(byte & 0x80)) { *val = v; return 1; }
+    }
+    return 0;
+}
+
+static void av1_parse_seq_obu(enc_ctx *c, const uint8_t *p, size_t n)
+{
+    av1_br b = {p, n * 8, 0};
+    av1_rb(&b, 3); /* seq_profile */
+    av1_rb(&b, 1); /* still_picture */
+    int rsh = (int)av1_rb(&b, 1);
+    c->av1_reduced_still = rsh;
+    c->av1_dec_model = 0;
+    c->av1_frame_id_present = 0;
+    c->av1_id_len = 0;
+    c->av1_order_hint_bits = 0;
+    c->av1_force_sct = 2;
+    c->av1_force_imv = 2;
+    if (!rsh) {
+        int timing = (int)av1_rb(&b, 1);
+        int dec_model = 0, bdl = 0;
+        if (timing) {
+            av1_rb(&b, 32); /* num_units_in_display_tick */
+            av1_rb(&b, 32); /* time_scale */
+            if (av1_rb(&b, 1)) av1_skip_uvlc(&b); /* equal_picture_interval */
+            dec_model = (int)av1_rb(&b, 1);
+            c->av1_dec_model = dec_model;
+            if (dec_model) {
+                bdl = (int)av1_rb(&b, 5) + 1;
+                av1_rb(&b, 32); /* num_units_in_decoding_tick */
+                av1_rb(&b, 5);  /* buffer_removal_time_length_minus_1 */
+                av1_rb(&b, 5);  /* frame_presentation_time_length_minus_1 */
+            }
+        }
+        int iddp = (int)av1_rb(&b, 1);
+        int op_cnt = (int)av1_rb(&b, 5);
+        for (int i = 0; i <= op_cnt; i++) {
+            av1_rb(&b, 12); /* operating_point_idc */
+            int lvl = (int)av1_rb(&b, 5);
+            if (lvl > 7) av1_rb(&b, 1);
+            if (dec_model && av1_rb(&b, 1)) {
+                av1_rb(&b, bdl);
+                av1_rb(&b, bdl);
+                av1_rb(&b, 1);
+            }
+            if (iddp && av1_rb(&b, 1)) av1_rb(&b, 4);
+        }
+    }
+    int fw = (int)av1_rb(&b, 4) + 1;
+    int fh = (int)av1_rb(&b, 4) + 1;
+    av1_rb(&b, fw);
+    av1_rb(&b, fh);
+    if (!rsh) {
+        c->av1_frame_id_present = (int)av1_rb(&b, 1);
+        if (c->av1_frame_id_present) {
+            int dlen = (int)av1_rb(&b, 4) + 2;
+            int alen = (int)av1_rb(&b, 3) + 1;
+            c->av1_id_len = dlen + alen;
+        }
+    }
+    av1_rb(&b, 1); /* use_128x128_superblock */
+    av1_rb(&b, 1); /* enable_filter_intra */
+    av1_rb(&b, 1); /* enable_intra_edge_filter */
+    if (!rsh) {
+        av1_rb(&b, 1); /* enable_interintra_compound */
+        av1_rb(&b, 1); /* enable_masked_compound */
+        av1_rb(&b, 1); /* enable_warped_motion */
+        av1_rb(&b, 1); /* enable_dual_filter */
+        int eoh = (int)av1_rb(&b, 1);
+        if (eoh) {
+            av1_rb(&b, 1); /* enable_jnt_comp */
+            av1_rb(&b, 1); /* enable_ref_frame_mvs */
+        }
+        int choose_sct = (int)av1_rb(&b, 1);
+        c->av1_force_sct = choose_sct ? 2 : (int)av1_rb(&b, 1);
+        if (c->av1_force_sct > 0) {
+            int choose_imv = (int)av1_rb(&b, 1);
+            c->av1_force_imv = choose_imv ? 2 : (int)av1_rb(&b, 1);
+        } else {
+            c->av1_force_imv = 2;
+        }
+        if (eoh) c->av1_order_hint_bits = (int)av1_rb(&b, 3) + 1;
+    }
+    if (b.pos <= b.bits) c->av1_seq_ok = 1;
+}
+
+static void av1_parse_packet(enc_ctx *c, const uint8_t *data, size_t size)
+{
+    c->av1_emit_ok = 0;
+    size_t off = 0;
+    while (off < size) {
+        uint8_t hdr = data[off++];
+        if (hdr & 0x80) break;
+        int type = (hdr >> 3) & 0x0f;
+        int ext  = (hdr >> 2) & 1;
+        int has_sz = (hdr >> 1) & 1;
+        if (ext) { if (off >= size) break; off++; }
+        size_t obu_sz = size - off;
+        if (has_sz && !av1_read_leb128(data, size, &off, &obu_sz)) break;
+        if (off + obu_sz > size) break;
+        const uint8_t *p = data + off;
+        off += obu_sz;
+
+        if (type == 1) { /* OBU_SEQUENCE_HEADER */
+            av1_parse_seq_obu(c, p, obu_sz);
+        } else if ((type == 3 || type == 6) && c->av1_seq_ok &&
+                   !c->av1_reduced_still && !c->av1_dec_model) {
+            /* OBU_FRAME_HEADER (3) or OBU_FRAME (6) */
+            av1_br b = {p, obu_sz * 8, 0};
+            if (av1_rb(&b, 1)) continue; /* show_existing_frame == 1 */
+            int ftype = (int)av1_rb(&b, 2);
+            int show  = (int)av1_rb(&b, 1);
+            if (!show) continue;
+            int err_res = (ftype == 3 || (ftype == 0 && show))
+                        ? 1 : (int)av1_rb(&b, 1);
+            av1_rb(&b, 1); /* disable_cdf_update */
+            int sct = (c->av1_force_sct == 2) ? (int)av1_rb(&b, 1)
+                                              : c->av1_force_sct;
+            if (sct && c->av1_force_imv == 2) av1_rb(&b, 1);
+            uint32_t fid = c->av1_frame_id_present
+                         ? av1_rb(&b, c->av1_id_len) : 0;
+            if (ftype != 3) av1_rb(&b, 1); /* frame_size_override_flag */
+            if (c->av1_order_hint_bits > 0) av1_rb(&b, c->av1_order_hint_bits);
+            if (!(ftype == 0 || ftype == 2 || err_res))
+                av1_rb(&b, 3); /* primary_ref_frame */
+            uint32_t rflags = (ftype == 3 || (ftype == 0 && show))
+                            ? 0xffu : av1_rb(&b, 8);
+            if (b.pos <= b.bits && rflags != 0) {
+                int slot = 0;
+                while (slot < 8 && !(rflags & (1u << slot))) slot++;
+                c->av1_emit_ok   = 1;
+                c->av1_emit_slot = slot;
+                c->av1_emit_id   = fid;
+            }
+            return;
+        }
+    }
+}
+
+static int av1_write_show_existing(enc_ctx *c, int64_t pts)
+{
+    uint8_t payload[8] = {0};
+    int bit = 0;
+#define PUTB(v) do { if (v) payload[bit >> 3] |= (uint8_t)(1u << (7 - (bit & 7))); bit++; } while (0)
+    PUTB(1); /* show_existing_frame = 1 */
+    PUTB((c->av1_emit_slot >> 2) & 1);
+    PUTB((c->av1_emit_slot >> 1) & 1);
+    PUTB(c->av1_emit_slot & 1);
+    if (c->av1_frame_id_present) {
+        for (int i = c->av1_id_len - 1; i >= 0; i--)
+            PUTB((c->av1_emit_id >> i) & 1u);
+    }
+    PUTB(1); /* trailing_one_bit */
+#undef PUTB
+    const int plen = (bit + 7) >> 3;
+    AVPacket *pkt = av_packet_alloc();
+    if (!pkt) return -1;
+    if (av_new_packet(pkt, 2 + plen) < 0) { av_packet_free(&pkt); return -1; }
+    pkt->data[0] = (uint8_t)((3u << 3) | (1u << 1)); /* OBU_FRAME_HEADER + has_size */
+    pkt->data[1] = (uint8_t)plen;
+    memcpy(pkt->data + 2, payload, (size_t)plen);
+    pkt->pts = pts;
+    pkt->dts = pts;
+    pkt->stream_index = c->vout;
+    av_packet_rescale_ts(pkt, c->enc->time_base,
+                         c->ofmt->streams[c->vout]->time_base);
+    int r = av_interleaved_write_frame(c->ofmt, pkt);
+    av_packet_free(&pkt);
+    if (r < 0) { AV(r); }
+    return 0;
+fail:
+    return -1;
+}
+
+static int av1_flush_held_for(enc_ctx *c, int64_t anchor_pts)
+{
+    while (c->av1_q_n > 0 && c->av1_q[c->av1_q_head].anchor_pts == anchor_pts) {
+        int64_t hpts = c->av1_q[c->av1_q_head].held_pts;
+        c->av1_q_head = (c->av1_q_head + 1) % (int)FF_ARRAY_ELEMS(c->av1_q);
+        c->av1_q_n--;
+        if (!c->av1_emit_ok) {
+            loge("av1_amf: packet did not refresh a reference slot for held-frame bypass");
+            return -1;
+        }
+        if (av1_write_show_existing(c, hpts) < 0) return -1;
+    }
+    return 0;
+}
+
+static int emit_output(enc_ctx *c, AVFrame *cuda_out, int64_t pts)
+{
+    return emit_output_ex(c, cuda_out, pts, 0);
+}
+
 /* Emit one finished output frame at pts (out_tb). Frames arrive in display
  * order (the non-RIFE ring drains FIFO; RIFE emits base then phases in
  * order); the timestamps come from the source frames (frame_pts). */
-static int emit_output(enc_ctx *c, AVFrame *cuda_out, int64_t pts)
+static int emit_output_ex(enc_ctx *c, AVFrame *cuda_out, int64_t pts, int held)
 {
     AVFrame *to_encode = NULL;
     AVFrame *resized = NULL;
@@ -3248,6 +3741,37 @@ static int emit_output(enc_ctx *c, AVFrame *cuda_out, int64_t pts)
     /* a preview session encodes nothing: the frame goes to the GUI (the
      * final resize is done in its image scaler) */
     if (c->o.session) return sess_emit(c, cuda_out, pts);
+
+    /* Zero-cost AV1 held-frame bypass: skip VCN encoding completely and emit
+     * a 5-byte AV1 OBU_FRAME_HEADER (show_existing_frame=1) referencing the
+     * anchor's refreshed slot. Bit-identical decoded output, 0.000 ms on VCN. */
+    if (held && c->av1_skip_en && c->opened && c->av1_has_anchor &&
+        c->av1_q_n < (int)FF_ARRAY_ELEMS(c->av1_q)) {
+        if (c->av1_emit_pts == c->av1_anchor_pts && c->av1_emit_ok && c->av1_q_n == 0) {
+            if (av1_write_show_existing(c, pts) < 0) goto done;
+        } else {
+            int tail = (c->av1_q_head + c->av1_q_n) % (int)FF_ARRAY_ELEMS(c->av1_q);
+            c->av1_q[tail].anchor_pts = c->av1_anchor_pts;
+            c->av1_q[tail].held_pts   = pts;
+            c->av1_q_n++;
+        }
+        if (c->o.preview && cuda_out) {
+            const int64_t now = av_gettime_relative();
+            if (!c->preview_at || now - c->preview_at >= 1000000) {
+                c->preview_at = now;
+                write_preview(c, cuda_out);
+            }
+        }
+        c->av1_skipped++;
+        c->out_frames++;
+        if ((c->out_frames & 31) == 0) {
+            const int64_t total = out_frames_est(c);
+            int pct = total ? (int)(c->out_frames * 100 / total) : 0;
+            progress("encode", c->out_frames, total, encode_fps(c),
+                     pct > 100 ? 100 : pct);
+        }
+        return 0;
+    }
 
     /* Zero-copy when NVENC can read the frame directly (nvenc_takes):
      * libaji's CUDA NV12/P010 output, DirectML's D3D11 output without a
@@ -3397,6 +3921,10 @@ encode:
         int sret = avcodec_send_frame(c->enc, sendf);
         av_frame_free(&sendf);
         if (sret < 0) { AV(sret); }
+        if (c->av1_skip_en) {
+            c->av1_has_anchor = 1;
+            c->av1_anchor_pts = pts;
+        }
     }
     if (drain_encoder(c, 0) < 0) goto done;
 
@@ -3428,12 +3956,23 @@ static int drain_encoder(enc_ctx *c, int flush)
             return 0;
         }
         if (r < 0) { av_packet_free(&pkt); AV(r); }
+        const int64_t raw_pts = pkt->pts;
+        if (c->av1_skip_en) {
+            if (!c->av1_seq_ok && c->enc->extradata && c->enc->extradata_size > 4 &&
+                c->enc->extradata[0] == 0x81)
+                av1_parse_packet(c, c->enc->extradata + 4, (size_t)c->enc->extradata_size - 4);
+            av1_parse_packet(c, pkt->data, (size_t)pkt->size);
+            c->av1_emit_pts = raw_pts;
+        }
         pkt->stream_index = c->vout;
         av_packet_rescale_ts(pkt, c->enc->time_base,
                              c->ofmt->streams[c->vout]->time_base);
         r = av_interleaved_write_frame(c->ofmt, pkt);
         av_packet_free(&pkt);
         if (r < 0) { AV(r); }
+        if (c->av1_skip_en && c->av1_q_n > 0) {
+            if (av1_flush_held_for(c, raw_pts) < 0) return -1;
+        }
     }
 fail:
     return -1;
@@ -3449,10 +3988,11 @@ static int ring_reclaim(enc_ctx *c, slot *s)
             return -1;
         }
     }
-    int r = emit_output(c, s->out, s->out->pts);
+    int r = emit_output_ex(c, s->out, s->out->pts, s->held);
     av_frame_free(&s->out);
     av_frame_free(&s->in_ref);
     s->ticket = 0;
+    s->held = 0;
     return r;
 }
 
@@ -3486,6 +4026,7 @@ static void ring_commit(enc_ctx *c, AVFrame *in_ref, AVFrame *out,
     s->in_ref = in_ref;
     s->out = out;
     s->ticket = ticket;
+    s->held = 0;
     c->ring_head = (c->ring_head + 1) % MAX_RING;
     c->ring_count++;
 }
@@ -3907,6 +4448,7 @@ static int plain_consume(enc_ctx *c, held_frame p, int skip)
         out->pts = p.f->pts;
         held_drop(&p);
         ring_commit(c, NULL, out, 0);
+        c->ring[(c->ring_head - 1 + MAX_RING) % MAX_RING].held = 1;
         return 0;
     }
     AVFrame *out = infer_enqueue(c, p.f);
@@ -4352,6 +4894,447 @@ static int64_t frame_pts(enc_ctx *c, const AVFrame *fr)
     return pts;
 }
 
+/* ---- CPU AVX2 pre-upload held-frame detection ---------------------------- */
+
+static int cpu_has_avx2(void)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+    static int cached = -1;
+    if (cached < 0) {
+        int info[4] = {0};
+        __cpuid(info, 0);
+        if (info[0] >= 7) {
+            __cpuidex(info, 7, 0);
+            cached = (info[1] & (1 << 5)) != 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached;
+#else
+    return 0;
+#endif
+}
+
+static int cpu_held_fmt_ok(int fmt)
+{
+    return fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P ||
+           fmt == AV_PIX_FMT_NV12 || fmt == AV_PIX_FMT_YUV420P10LE ||
+           fmt == AV_PIX_FMT_P010LE;
+}
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+static void cpu_plane_diff_u8_avx2(const uint8_t *a, int sa,
+                                   const uint8_t *b, int sb,
+                                   int w, int h, int do_regions,
+                                   float stop_above,
+                                   float *max_tile, long long rsum[16])
+{
+    const int tx_n = (w + 7) / 8, ty_n = (h + 7) / 8;
+    const __m256i z = _mm256_setzero_si256();
+    const float inv64 = 1.0f / 64.0f;
+    const int64_t stop_i64 = stop_above > 0.0f ? (int64_t)(stop_above * 64.0f) : INT64_MAX;
+    float mx = *max_tile;
+    for (int ty = 0; ty < ty_n; ty++) {
+        const int y0 = ty * 8;
+        const int rh = (y0 + 8 <= h) ? 8 : (h - y0);
+        const int ry = do_regions ? (ty * 4 / ty_n) : 0;
+        int tx = 0;
+        if (rh == 8 && !do_regions) {
+            for (; tx + 4 <= tx_n && (tx + 4) * 8 <= w; tx += 4) {
+                const int x0 = tx * 8;
+                __m256i sad = z;
+                for (int r = 0; r < 8; r++) {
+                    const __m256i va = _mm256_loadu_si256((const __m256i *)(a + (size_t)(y0 + r) * sa + x0));
+                    const __m256i vb = _mm256_loadu_si256((const __m256i *)(b + (size_t)(y0 + r) * sb + x0));
+                    sad = _mm256_add_epi64(sad, _mm256_sad_epu8(va, vb));
+                }
+                int64_t d4[4];
+                _mm256_storeu_si256((__m256i *)d4, sad);
+                int64_t m4 = d4[0] > d4[1] ? d4[0] : d4[1];
+                int64_t m2 = d4[2] > d4[3] ? d4[2] : d4[3];
+                if (m2 > m4) m4 = m2;
+                const float m = (float)m4 * inv64;
+                if (m > mx) {
+                    mx = m;
+                    if (m4 > stop_i64) { *max_tile = mx; return; }
+                }
+            }
+        } else if (rh == 8) {
+            for (; tx + 4 <= tx_n && (tx + 4) * 8 <= w; tx += 4) {
+                const int x0 = tx * 8;
+                __m256i sad = z, sum_a = z, sum_b = z;
+                for (int r = 0; r < 8; r++) {
+                    const __m256i va = _mm256_loadu_si256((const __m256i *)(a + (size_t)(y0 + r) * sa + x0));
+                    const __m256i vb = _mm256_loadu_si256((const __m256i *)(b + (size_t)(y0 + r) * sb + x0));
+                    sad = _mm256_add_epi64(sad, _mm256_sad_epu8(va, vb));
+                    sum_a = _mm256_add_epi64(sum_a, _mm256_sad_epu8(va, z));
+                    sum_b = _mm256_add_epi64(sum_b, _mm256_sad_epu8(vb, z));
+                }
+                int64_t d4[4], a4[4], b4[4];
+                _mm256_storeu_si256((__m256i *)d4, sad);
+                int64_t m4 = d4[0] > d4[1] ? d4[0] : d4[1];
+                int64_t m2 = d4[2] > d4[3] ? d4[2] : d4[3];
+                if (m2 > m4) m4 = m2;
+                const float m = (float)m4 * inv64;
+                if (m > mx) {
+                    mx = m;
+                    if (m4 > stop_i64) { *max_tile = mx; return; }
+                }
+                _mm256_storeu_si256((__m256i *)a4, sum_a);
+                _mm256_storeu_si256((__m256i *)b4, sum_b);
+                for (int k = 0; k < 4; k++)
+                    rsum[ry * 4 + ((tx + k) * 4 / tx_n)] += (b4[k] - a4[k]);
+            }
+        }
+        for (; tx < tx_n; tx++) {
+            const int x0 = tx * 8;
+            const int rw = (x0 + 8 <= w) ? 8 : (w - x0);
+            int abs_s = 0, sgn_s = 0;
+            for (int r = 0; r < rh; r++) {
+                const uint8_t *pa = a + (size_t)(y0 + r) * sa + x0;
+                const uint8_t *pb = b + (size_t)(y0 + r) * sb + x0;
+                for (int c = 0; c < rw; c++) {
+                    int d = (int)pb[c] - (int)pa[c];
+                    abs_s += d < 0 ? -d : d;
+                    sgn_s += d;
+                }
+            }
+            const float m = (float)abs_s / (float)(rw * rh);
+            if (m > mx) {
+                mx = m;
+                if (stop_above > 0.0f && mx > stop_above) { *max_tile = mx; return; }
+            }
+            if (do_regions) rsum[ry * 4 + (tx * 4 / tx_n)] += sgn_s;
+        }
+    }
+    *max_tile = mx;
+}
+static void cpu_plane_diff_u16_avx2(const uint8_t *a, int sa,
+                                    const uint8_t *b, int sb,
+                                    int w, int h, float scale, int do_regions,
+                                    float stop_above,
+                                    float *max_tile, long long rsum[16])
+{
+    const int tx_n = (w + 7) / 8, ty_n = (h + 7) / 8;
+    const __m256i z = _mm256_setzero_si256();
+    const float inv64 = scale / 64.0f;
+    float mx = *max_tile;
+    for (int ty = 0; ty < ty_n; ty++) {
+        const int y0 = ty * 8;
+        const int rh = (y0 + 8 <= h) ? 8 : (h - y0);
+        const int ry = do_regions ? (ty * 4 / ty_n) : 0;
+        int tx = 0;
+        if (rh == 8) {
+            for (; tx + 2 <= tx_n && (tx + 2) * 8 <= w; tx += 2) {
+                const int x0 = tx * 8;
+                __m256i abs0 = z, abs1 = z, sgn0 = z, sgn1 = z;
+                for (int r = 0; r < 8; r++) {
+                    const __m256i va = _mm256_loadu_si256(
+                        (const __m256i *)((const uint16_t *)(a + (size_t)(y0 + r) * sa) + x0));
+                    const __m256i vb = _mm256_loadu_si256(
+                        (const __m256i *)((const uint16_t *)(b + (size_t)(y0 + r) * sb) + x0));
+                    const __m256i d = _mm256_sub_epi16(_mm256_max_epu16(va, vb),
+                                                       _mm256_min_epu16(va, vb));
+                    abs0 = _mm256_add_epi32(abs0, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(d)));
+                    abs1 = _mm256_add_epi32(abs1, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(d, 1)));
+                    if (do_regions) {
+                        const __m256i va0 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(va));
+                        const __m256i vb0 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(vb));
+                        const __m256i va1 = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(va, 1));
+                        const __m256i vb1 = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(vb, 1));
+                        sgn0 = _mm256_add_epi32(sgn0, _mm256_sub_epi32(vb0, va0));
+                        sgn1 = _mm256_add_epi32(sgn1, _mm256_sub_epi32(vb1, va1));
+                    }
+                }
+                __m128i lo0 = _mm_add_epi32(_mm256_castsi256_si128(abs0), _mm256_extracti128_si256(abs0, 1));
+                lo0 = _mm_add_epi32(lo0, _mm_shuffle_epi32(lo0, 0x4e));
+                lo0 = _mm_add_epi32(lo0, _mm_shuffle_epi32(lo0, 0xb1));
+                const int32_t a0 = _mm_cvtsi128_si32(lo0);
+
+                __m128i lo1 = _mm_add_epi32(_mm256_castsi256_si128(abs1), _mm256_extracti128_si256(abs1, 1));
+                lo1 = _mm_add_epi32(lo1, _mm_shuffle_epi32(lo1, 0x4e));
+                lo1 = _mm_add_epi32(lo1, _mm_shuffle_epi32(lo1, 0xb1));
+                const int32_t a1 = _mm_cvtsi128_si32(lo1);
+
+                const int32_t am = a0 > a1 ? a0 : a1;
+                const float m = (float)am * inv64;
+                if (m > mx) {
+                    mx = m;
+                    if (stop_above > 0.0f && mx > stop_above) { *max_tile = mx; return; }
+                }
+                if (do_regions) {
+                    __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(sgn0), _mm256_extracti128_si256(sgn0, 1));
+                    s0 = _mm_add_epi32(s0, _mm_shuffle_epi32(s0, 0x4e));
+                    s0 = _mm_add_epi32(s0, _mm_shuffle_epi32(s0, 0xb1));
+                    rsum[ry * 4 + (tx * 4 / tx_n)] += (long long)_mm_cvtsi128_si32(s0);
+
+                    __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(sgn1), _mm256_extracti128_si256(sgn1, 1));
+                    s1 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, 0x4e));
+                    s1 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, 0xb1));
+                    rsum[ry * 4 + ((tx + 1) * 4 / tx_n)] += (long long)_mm_cvtsi128_si32(s1);
+                }
+            }
+        }
+        for (; tx < tx_n; tx++) {
+            const int x0 = tx * 8;
+            const int rw = (x0 + 8 <= w) ? 8 : (w - x0);
+            int64_t abs_s = 0, sgn_s = 0;
+            for (int r = 0; r < rh; r++) {
+                const uint16_t *pa = (const uint16_t *)(a + (size_t)(y0 + r) * sa) + x0;
+                const uint16_t *pb = (const uint16_t *)(b + (size_t)(y0 + r) * sb) + x0;
+                for (int c = 0; c < rw; c++) {
+                    int d = (int)pb[c] - (int)pa[c];
+                    abs_s += d < 0 ? -d : d;
+                    sgn_s += d;
+                }
+            }
+            const float m = (float)abs_s * (scale / (float)(rw * rh));
+            if (m > mx) {
+                mx = m;
+                if (stop_above > 0.0f && mx > stop_above) { *max_tile = mx; return; }
+            }
+            if (do_regions) rsum[ry * 4 + (tx * 4 / tx_n)] += sgn_s;
+        }
+    }
+    *max_tile = mx;
+}
+#endif
+
+static void cpu_plane_diff_scalar(const uint8_t *a, int sa,
+                                  const uint8_t *b, int sb,
+                                  int w, int h, int is16, float scale,
+                                  int do_regions, float stop_above,
+                                  float *max_tile, long long rsum[16])
+{
+    const int tx_n = (w + 7) / 8, ty_n = (h + 7) / 8;
+    float mx = *max_tile;
+    for (int ty = 0; ty < ty_n; ty++) {
+        const int y0 = ty * 8, rh = (y0 + 8 <= h) ? 8 : (h - y0);
+        const int ry = do_regions ? (ty * 4 / ty_n) : 0;
+        for (int tx = 0; tx < tx_n; tx++) {
+            const int x0 = tx * 8, rw = (x0 + 8 <= w) ? 8 : (w - x0);
+            int64_t abs_s = 0, sgn_s = 0;
+            for (int r = 0; r < rh; r++) {
+                if (is16) {
+                    const uint16_t *pa = (const uint16_t *)(a + (size_t)(y0 + r) * sa) + x0;
+                    const uint16_t *pb = (const uint16_t *)(b + (size_t)(y0 + r) * sb) + x0;
+                    for (int c = 0; c < rw; c++) {
+                        int d = (int)pb[c] - (int)pa[c];
+                        abs_s += d < 0 ? -d : d;
+                        sgn_s += d;
+                    }
+                } else {
+                    const uint8_t *pa = a + (size_t)(y0 + r) * sa + x0;
+                    const uint8_t *pb = b + (size_t)(y0 + r) * sb + x0;
+                    for (int c = 0; c < rw; c++) {
+                        int d = (int)pb[c] - (int)pa[c];
+                        abs_s += d < 0 ? -d : d;
+                        sgn_s += d;
+                    }
+                }
+            }
+            const float m = (float)abs_s * (scale / (float)(rw * rh));
+            if (m > mx) {
+                mx = m;
+                if (stop_above > 0.0f && mx > stop_above) { *max_tile = mx; return; }
+            }
+            if (do_regions) rsum[ry * 4 + (tx * 4 / tx_n)] += sgn_s;
+        }
+    }
+    *max_tile = mx;
+}
+
+static void cpu_frame_diff(enc_ctx *c, const AVFrame *a, const AVFrame *b,
+                           float stop_above, float *out_d, float *out_fade)
+{
+    const int64_t t0 = av_gettime_relative();
+    const int w = a->width, h = a->height, fmt = a->format;
+    const int is16 = (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_P010LE);
+    const int is_semi = (fmt == AV_PIX_FMT_NV12 || fmt == AV_PIX_FMT_P010LE);
+    const float scale = (fmt == AV_PIX_FMT_YUV420P10LE) ? (1.0f / 4.0f)
+                      : (fmt == AV_PIX_FMT_P010LE)      ? (1.0f / 256.0f)
+                                                        : 1.0f;
+    float mx = 0.0f;
+    long long rsum[16] = {0};
+    const int avx2 = cpu_has_avx2();
+    const int do_r = out_fade != NULL;
+
+    /* Plane 0: Y */
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+    if (avx2 && !is16)
+        cpu_plane_diff_u8_avx2(a->data[0], a->linesize[0], b->data[0], b->linesize[0],
+                               w, h, do_r, stop_above, &mx, rsum);
+    else if (avx2 && is16)
+        cpu_plane_diff_u16_avx2(a->data[0], a->linesize[0], b->data[0], b->linesize[0],
+                                w, h, scale, do_r, stop_above, &mx, rsum);
+    else
+#endif
+        cpu_plane_diff_scalar(a->data[0], a->linesize[0], b->data[0], b->linesize[0],
+                              w, h, is16, scale, do_r, stop_above, &mx, rsum);
+
+    /* Chroma plane(s) — skipped immediately if Y already exceeded stop_above */
+    if (!(stop_above > 0.0f && mx > stop_above)) {
+        if (is_semi) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+            if (avx2 && !is16)
+                cpu_plane_diff_u8_avx2(a->data[1], a->linesize[1], b->data[1], b->linesize[1],
+                                       w, h / 2, 0, stop_above, &mx, rsum);
+            else if (avx2 && is16)
+                cpu_plane_diff_u16_avx2(a->data[1], a->linesize[1], b->data[1], b->linesize[1],
+                                        w, h / 2, scale, 0, stop_above, &mx, rsum);
+            else
+#endif
+                cpu_plane_diff_scalar(a->data[1], a->linesize[1], b->data[1], b->linesize[1],
+                                      w, h / 2, is16, scale, 0, stop_above, &mx, rsum);
+        } else {
+            for (int p = 1; p <= 2 && !(stop_above > 0.0f && mx > stop_above); p++) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+                if (avx2 && !is16)
+                    cpu_plane_diff_u8_avx2(a->data[p], a->linesize[p], b->data[p], b->linesize[p],
+                                           w / 2, h / 2, 0, stop_above, &mx, rsum);
+                else if (avx2 && is16)
+                    cpu_plane_diff_u16_avx2(a->data[p], a->linesize[p], b->data[p], b->linesize[p],
+                                            w / 2, h / 2, scale, 0, stop_above, &mx, rsum);
+                else
+#endif
+                    cpu_plane_diff_scalar(a->data[p], a->linesize[p], b->data[p], b->linesize[p],
+                                          w / 2, h / 2, is16, scale, 0, stop_above, &mx, rsum);
+            }
+        }
+    }
+
+    *out_d = mx;
+    if (out_fade) {
+        if (stop_above > 0.0f && mx > stop_above) {
+            *out_fade = 0.0f;
+        } else {
+            const int tiles[2] = {(w + 7) / 8, (h + 7) / 8};
+            const int dims[2] = {w, h};
+            int span[2][4];
+            for (int d = 0; d < 2; d++) {
+                for (int i = 0; i < 4; i++) {
+                    int lo = (i * tiles[d] + 3) / 4;
+                    int hi = ((i + 1) * tiles[d] + 3) / 4;
+                    int end = hi * 8;
+                    if (end > dims[d]) end = dims[d];
+                    span[d][i] = hi > lo ? end - lo * 8 : 0;
+                }
+            }
+            float mf = 0.0f;
+            for (int ry = 0; ry < 4; ry++) {
+                for (int rx = 0; rx < 4; rx++) {
+                    double n = (double)span[0][rx] * span[1][ry];
+                    float rm = n > 0 ? (float)(rsum[ry * 4 + rx] * (double)scale / n) : 0.0f;
+                    if (rm < 0.0f) rm = -rm;
+                    if (rm > mf) mf = rm;
+                }
+            }
+            *out_fade = mf;
+        }
+    }
+    c->cpu_cmps++;
+    c->cpu_cmp_us += av_gettime_relative() - t0;
+}
+
+static int cpu_held_compat(const AVFrame *a, const AVFrame *b)
+{
+    return a && b && a->width == b->width && a->height == b->height &&
+           a->format == b->format && a->colorspace == b->colorspace &&
+           a->color_range == b->color_range;
+}
+
+static int cpu_held_ahead(enc_ctx *c, const AVFrame *p, float d_ap,
+                          const AVFrame *n, float *d_an, float *f_an)
+{
+    float d_pn = 0.0f;
+    cpu_frame_diff(c, c->cpu_anchor, n, 0.0f, d_an, f_an);
+    cpu_frame_diff(c, p, n, 0.0f, &d_pn, NULL);
+    const float T = c->o.reuse_t;
+    if (*d_an > T && d_pn <= T) return 0;
+    float base = d_ap > d_pn ? d_ap : d_pn;
+    if (base < 0.5f) base = 0.5f;
+    if (*d_an > 1.5f * base) return 0;
+    return 1;
+}
+
+/* Decide held frames on host CPU memory BEFORE to_device() so held frames
+ * skip swscale, PCIe upload, D3D11 copy, D3D11 mark, GPU diff, AI upscale,
+ * and VCN encode. Returns 0 on ok, -1 on error. */
+static int push_cpu_held(enc_ctx *c, AVFrame *fr)
+{
+    if (fr) {
+        int tail = (c->cpu_hq_head + c->cpu_hq_n) & 3;
+        c->cpu_hq[tail] = fr;
+        c->cpu_hq_id[tail] = c->held_id++;
+        c->cpu_hq_n++;
+    }
+    while (c->cpu_hq_n > (fr ? 2 : 0)) {
+        AVFrame *p = c->cpu_hq[c->cpu_hq_head];
+        uint64_t pid = c->cpu_hq_id[c->cpu_hq_head];
+        c->cpu_hq[c->cpu_hq_head] = NULL;
+        c->cpu_hq_head = (c->cpu_hq_head + 1) & 3;
+        c->cpu_hq_n--;
+        AVFrame *n  = c->cpu_hq_n > 0 ? c->cpu_hq[c->cpu_hq_head] : NULL;
+        AVFrame *n2 = c->cpu_hq_n > 1 ? c->cpu_hq[(c->cpu_hq_head + 1) & 3] : NULL;
+        uint64_t nid = c->cpu_hq_n > 0 ? c->cpu_hq_id[c->cpu_hq_head] : 0;
+
+        int skip = 0;
+        const int known = c->cpu_next_known && pid == c->cpu_next_id;
+        float d_ap = c->cpu_next_d, f_ap = c->cpu_next_fade;
+        c->cpu_next_known = 0;
+        c->cpu_seen++;
+
+        if (c->cpu_anchor && !cpu_held_compat(c->cpu_anchor, p)) {
+            av_frame_free(&c->cpu_anchor);
+            c->cpu_skip_run = 0;
+        }
+        if (c->cpu_anchor && c->anchor_out->buf[0] &&
+            c->cpu_skip_run < AJI_HELD_MAX_RUN_DEFAULT &&
+            n && n2 && cpu_held_compat(p, n) && cpu_held_compat(p, n2) &&
+            !frame_damaged(p) && !frame_damaged(n) && !frame_damaged(n2)) {
+            if (!known) cpu_frame_diff(c, c->cpu_anchor, p, c->o.reuse_t, &d_ap, &f_ap);
+            if (d_ap <= c->o.reuse_t && f_ap <= c->o.reuse_fade) {
+                float d_an = 0, f_an = 0, d_an2 = 0, f_an2 = 0;
+                if (cpu_held_ahead(c, p, d_ap, n, &d_an, &f_an) &&
+                    cpu_held_ahead(c, p, d_ap, n2, &d_an2, &f_an2)) {
+                    skip = 1;
+                    c->cpu_next_known = 1;
+                    c->cpu_next_id = nid;
+                    c->cpu_next_d = d_an;
+                    c->cpu_next_fade = f_an;
+                }
+            }
+        }
+
+        if (ring_make_room(c) < 0) { av_frame_free(&p); return -1; }
+        if (skip) {
+            c->cpu_skip_run++;
+            c->cpu_reused++;
+            AVFrame *out = av_frame_clone(c->anchor_out);
+            if (!out) { loge("av_frame_clone failed"); av_frame_free(&p); return -1; }
+            out->pts = p->pts;
+            av_frame_free(&p);
+            ring_commit(c, NULL, out, 0);
+            c->ring[(c->ring_head - 1 + MAX_RING) % MAX_RING].held = 1;
+        } else {
+            c->cpu_skip_run = 0;
+            av_frame_free(&c->cpu_anchor);
+            if (!frame_damaged(p)) c->cpu_anchor = av_frame_clone(p);
+            AVFrame *dev = to_device(c, p);
+            if (!dev) return -1;
+            AVFrame *out = infer_enqueue(c, dev);
+            if (!out) { av_frame_free(&dev); return -1; }
+            av_frame_unref(c->anchor_out);
+            if (av_frame_ref(c->anchor_out, out) < 0) {
+                av_frame_free(&out); av_frame_free(&dev); return -1;
+            }
+            ring_commit(c, dev, out, aji_flush(c->aji, c->stream));
+        }
+    }
+    return fr ? 0 : ring_drain(c);
+}
+
 /* one decoded frame into the active pipeline (NULL flushes it) */
 static int push_frame(enc_ctx *c, AVFrame *fr)
 {
@@ -4377,6 +5360,14 @@ static int push_frame(enc_ctx *c, AVFrame *fr)
             }
             c->sess_after++;
         }
+    }
+    /* Fast CPU pre-upload held-frame bypass for host-decoded frames */
+    if (c->cpu_held_en) {
+        if (!fr || (!fr->hw_frames_ctx && cpu_held_fmt_ok(fr->format)))
+            return push_cpu_held(c, fr);
+        /* Unexpected frame format: drain CPU queue and fall back to GPU path */
+        if (c->cpu_hq_n && push_cpu_held(c, NULL) < 0) { av_frame_free(&fr); return -1; }
+        c->cpu_held_en = 0;
     }
     if (fr && (!c->passthrough || c->rife_only || c->sq_before) &&
         !(fr = to_device(c, fr)))
@@ -4444,6 +5435,14 @@ static int reuse_setup(enc_ctx *c)
     if (trace && *trace && aji_held_set_trace(c->held, trace) != AJI_OK)
         loge("held frames: can't write %s", trace);
     c->reuse = 1;
+    {
+        const char *env_ch = getenv("AJI_CPU_HELD");
+        if (!c->rife && !c->temporal_r && !c->nvdec && !c->o.session &&
+            !c->passthrough && !c->sq_before && !(c->pad_r || c->pad_b) &&
+            !(env_ch && !strcmp(env_ch, "0"))) {
+            c->cpu_held_en = 1;
+        }
+    }
     loge("held frames: %s for unchanged frames "
          "(tile threshold %.2f, fade threshold %.3f, at most %d in a row; "
          "--no-reuse-held-frames turns it off)",
@@ -4582,7 +5581,15 @@ static int run(enc_ctx *c)
         loge("rife: %lld held pairs not interpolated (%lld in-betweens repeat "
              "their first frame)", (long long)c->held_pairs,
              (long long)c->held_interps);
-    if (c->held) {
+    if (c->cpu_seen) {
+        loge("held frames: reused %lld of %lld (%.1f%%)",
+             (long long)c->cpu_reused, (long long)c->cpu_seen,
+             100.0 * c->cpu_reused / c->cpu_seen);
+        if (c->cpu_cmps)
+            loge("held frames (CPU %s): %lld comparisons, %.3f ms each on average",
+                 cpu_has_avx2() ? "AVX2" : "scalar", (long long)c->cpu_cmps,
+                 c->cpu_cmp_us / 1e3 / c->cpu_cmps);
+    } else if (c->held) {
         aji_held_stats st;
         memset(&st, 0, sizeof(st));
         st.struct_size = sizeof(st);
@@ -4595,6 +5602,9 @@ static int run(enc_ctx *c)
                  (long long)st.comparisons,
                  st.compare_ns / 1e6 / st.comparisons);
     }
+    if (c->av1_skipped)
+        loge("av1_amf: bypassed %lld held frames via show_existing_frame (0 ms encode)",
+             (long long)c->av1_skipped);
     if (c->damage_spots)
         loge("damaged video: %lld spot(s), encoded past (concealed frames "
              "kept, data the decoder rejected dropped)",
@@ -4801,6 +5811,8 @@ static void cleanup(enc_ctx *c)
         av_frame_free(&c->hq[i].copy);
         if (c->hq[i].ev) cudaEventDestroy(c->hq[i].ev);
     }
+    for (int i = 0; i < 4; i++) av_frame_free(&c->cpu_hq[i]);
+    av_frame_free(&c->cpu_anchor);
     av_frame_free(&c->anchor_src);
     av_frame_free(&c->anchor_out);
     av_frame_free(&c->anchor_work);
@@ -4839,6 +5851,9 @@ static void cleanup(enc_ctx *c)
         avformat_free_context(c->ofmt);
     }
     if (c->ifmt) avformat_close_input(&c->ifmt);
+#ifdef _WIN32
+    d3d11_stage_free(c);
+#endif
     av_buffer_unref(&c->hw_device);
     if (c->ctx_pushed) { CUcontext old; cuCtxPopCurrent(&old); }
 }

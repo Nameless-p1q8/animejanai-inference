@@ -33,15 +33,20 @@ struct Dispatch {
     uint32_t subgroup = 0;    // required subgroup size
     uint32_t shared_bytes = 0;
     uint32_t threads = 0;     // invocations per workgroup
-    int tile_h = 0;           // conv: output rows per workgroup (16 pixels wide)
+    int tile_w = 16;          // conv: output columns per workgroup (16 default; 32/30/14 for FP8/fused2)
+    int tile_h = 0;           // conv: output rows per workgroup
     int tile_px = 0;          // concat: pixels per workgroup
 };
 
 constexpr int kConvVariants = 2;
+constexpr float kFp8ActScale = 4.0f;
 
 // The dispatch for variant v (0 .. kConvVariants-1) of a conv / concat on family f, or false
 // (and *why) when no embedded module implements it or the device can't run it.
 bool conv_dispatch(const Device &dev, const ConvKey &k, int v, Dispatch *d, std::string *why);
+bool conv_head_fp8_dispatch(const Device &dev, const ConvKey &k, int v, Dispatch *d, std::string *why);
+bool conv_fp8_dispatch(const Device &dev, int c, int act, bool fp8_in, bool fp8_out, int v, Dispatch *d, std::string *why);
+bool fused2_fp8_dispatch(const Device &dev, int act, bool fp8_out, int w, Dispatch *d, std::string *why);
 bool concat_dispatch(const Device &dev, int c, int nsrc, Dispatch *d, std::string *why);
 const char *conv_variant_name(Family f, int v);
 
@@ -51,8 +56,13 @@ const char *conv_variant_name(Family f, int v);
 // [taps][cin_pad/16][cout_pad/16][16 lanes][16 k], lane l of group g holding w[t][16kc+k][16g+l].
 std::vector<uint16_t> pack_weights(Family f, const uint16_t *w, int taps, int cin, int cin_pad, int cout, int cout_pad,
                                    bool col_b = false);
+// Column-major FP8 E4M3 weights [taps][cout_pad][cin_pad] with per-output-channel dequantize
+// scales (pre-multiplied by out_scale / in_scale) and scaled bias appended in params_out.
+void pack_weights_fp8(const uint16_t *w, const float *bias, int taps, int cin, int cin_pad, int cout, int cout_pad,
+                      float in_scale, float out_scale, std::vector<uint8_t> *w_out, std::vector<float> *params_out);
 // n floats as fp16 bits, zero-padded to npad.
 std::vector<uint16_t> pack_vector(const float *v, int n, int npad);
+std::vector<float> pack_vector_f32(const float *v, int n, int npad);
 
 }  // namespace ajivk
 
