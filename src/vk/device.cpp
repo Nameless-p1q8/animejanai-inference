@@ -156,10 +156,6 @@ DeviceInfo probe(VkPhysicalDevice p, uint32_t index)
     // B packing, 32 KiB-friendly tiles, and fp32 WMMA accumulation in gconv (requires cm16_acc32).
     const bool cm16_default = d.cm16 && (d.vendor == kVendorNvidia || amd_hw_wmma);
     d.cm16_col_b = d.cm16 && d.cm16_acc32 && d.vendor == kVendorAmd;
-    const char *fp8_env = std::getenv("AJI_VK_FP8");
-    const bool fp8_allowed = !(fp8_env && !std::strcmp(fp8_env, "0"));
-    d.cm16_fp8 = fp8_allowed && d.cm16_col_b && f8_ext && f.f8.shaderFloat8 && f.f8.shaderFloat8CooperativeMatrix &&
-                 f.f12.storageBuffer8BitAccess;
     d.family = cm16_default ? Family::CM16 : d.sg16 ? Family::SG16 : d.plain ? Family::PLAIN : Family::None;
     if (d.cm16 && !cm16_default && d.family == Family::None) d.cm16_why = "untested on this vendor (AJI_VK_FAMILY=cm16 enables it)";
     if (const char *e = std::getenv("AJI_VK_FAMILY")) {
@@ -167,6 +163,10 @@ DeviceInfo probe(VkPhysicalDevice p, uint32_t index)
         else if (!std::strcmp(e, "sg16")) d.family = d.sg16 ? Family::SG16 : Family::None;
         else if (!std::strcmp(e, "plain")) d.family = d.plain ? Family::PLAIN : Family::None;
     }
+    const char *fp8_env = std::getenv("AJI_VK_FP8");
+    const bool fp8_allowed = !(fp8_env && !std::strcmp(fp8_env, "0"));
+    d.cm16_fp8 = d.family == Family::CM16 && fp8_allowed && d.cm16_col_b && f8_ext && f.f8.shaderFloat8 &&
+                 f.f8.shaderFloat8CooperativeMatrix && f.f12.storageBuffer8BitAccess;
     (void)kVendorIntel;
     return d;
 }
