@@ -20,7 +20,7 @@ namespace {
 
 constexpr uint32_t kMagic = 0x07230203u;
 constexpr uint32_t kOpCapability = 17, kOpEntryPoint = 15;
-constexpr uint32_t kCapFloat16 = 9, kCapGroupNonUniform = 61, kCapCooperativeMatrixKHR = 6022;
+constexpr uint32_t kCapFloat16 = 9, kCapGroupNonUniform = 61, kCapFloat8EXT = 4212, kCapCooperativeMatrixKHR = 6022;
 constexpr uint32_t kExecutionModelGLCompute = 5;
 
 int check_module(const SpirvModule &m)
@@ -45,7 +45,12 @@ int check_module(const SpirvModule &m)
     CHECK(i == m.words);
     CHECK(entry_points == 1);
     const bool kernel = !std::strncmp(m.name, "c3_", 3) || !std::strncmp(m.name, "cat_", 4) || !std::strncmp(m.name, "g3_", 3);
-    if (kernel) CHECK(caps.count(kCapFloat16));  // the model kernels; the tiling ones are fp32
+    if (std::strstr(m.name, "_fp8_")) {
+        CHECK(caps.count(kCapFloat8EXT));
+        CHECK(caps.count(kCapCooperativeMatrixKHR));
+    } else if (kernel) {
+        CHECK(caps.count(kCapFloat16));  // the model kernels; the tiling ones are fp32
+    }
     if (std::strstr(m.name, "_cm16_")) CHECK(caps.count(kCapCooperativeMatrixKHR));
     if (std::strstr(m.name, "_sg16_")) {
         CHECK(caps.count(kCapGroupNonUniform));
