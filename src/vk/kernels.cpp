@@ -1,6 +1,9 @@
 // vk/kernels.cpp — see kernels.h. Module names must match src/vk/shaders/shaders.txt.
 #include "vk/kernels.h"
 
+#include <cmath>
+#include <cstring>
+
 #include "native/pack.h"
 #include "vk/spirv.h"
 
@@ -88,6 +91,82 @@ bool conv_dispatch(const Device &dev, const ConvKey &k, int v, Dispatch *d, std:
     return finish(dev, d, why);
 }
 
+bool conv_head_fp8_dispatch(const Device &dev, const ConvKey &k, Dispatch *d, std::string *why)
+{
+    if (!dev.info().cm16_fp8 || (k.in != 1 && k.in != 2) || k.out != 0 || k.gate != 0 ||
+        (k.act != 1 && k.act != 2) || k.cinp != 16 || (k.coutp != 32 && k.coutp != 64))
+        return fail(why, "unsupported fp8 head");
+    *d = Dispatch{};
+    d->module = "c3_cm16_i16_o" + std::to_string(k.coutp) + "_n" + std::to_string(k.in) +
+                "a" + std::to_string(k.act) + "g0o0_fp8o_w8r1";
+    d->subgroup = 32;
+    d->local_size = d->threads = 256;
+    d->tile_w = 16;
+    d->tile_h = 8;
+    d->shared_bytes = conv_shared(k, 8, 0);
+    return finish(dev, d, why);
+}
+
+bool conv_fp8_dispatch(const Device &dev, int c, bool fp8_in, int act, bool fp8_out, int v, Dispatch *d, std::string *why)
+{
+    if (!dev.info().cm16_fp8 || (c != 32 && c != 48 && c != 64) || (act != 1 && act != 2) || v < 0 || v >= kConvVariants)
+        return fail(why, "unsupported fp8 body");
+    int rwarps = 0, nwarps = 0, wr = 0;
+    if (c == 32 && fp8_in && v == 0) {
+        rwarps = 4; nwarps = 1; wr = 2;
+    } else if (c == 48 && act == 1 && (fp8_in || fp8_out)) {
+        rwarps = v == 0 ? 8 : 4; nwarps = 1; wr = v == 0 ? 1 : 2;
+    } else if (c == 64 && (fp8_in || (act == 1 && fp8_out))) {
+        if (v == 1 && !fp8_out) return fail(why, "no v1 for fp16 output c64");
+        rwarps = 4; nwarps = 2; wr = v == 0 ? 1 : 2;
+    } else {
+        return fail(why, "unsupported fp8 body variant");
+    }
+    *d = Dispatch{};
+    d->module = "c3_fp8_c" + std::to_string(c) + "_i" + (fp8_in ? "1" : "0") +
+                "_a" + std::to_string(act) + "_o" + (fp8_out ? "1" : "0") + "_v" + std::to_string(v);
+    d->subgroup = 32;
+    d->local_size = d->threads = (uint32_t)(rwarps * nwarps * 32);
+    d->tile_w = 32;
+    d->tile_h = rwarps * wr;
+    const uint32_t halo_b = (uint32_t)((d->tile_h + 2) * 34 * (c + 16));
+    const uint32_t stage_b = (uint32_t)(d->tile_h * 32 * (fp8_out ? (c + 16) : (c + 8) * 2));
+    d->shared_bytes = halo_b > stage_b ? halo_b : stage_b;
+    return finish(dev, d, why);
+}
+
+bool fused2_fp8_dispatch(const Device &dev, int c, bool fp8_in, int act, bool fp8_out, int w, Dispatch *d, std::string *why)
+{
+    if (!dev.info().cm16_fp8 || c != 32 || !fp8_in || (act != 1 && act != 2) || w < 60)
+        return fail(why, "unsupported fp8 fused2");
+    *d = Dispatch{};
+    d->module = "c3_fp8_f2_c32_i1_a" + std::to_string(act) + "_o" + (fp8_out ? "1" : "0");
+    d->subgroup = 32;
+    d->local_size = d->threads = 256;
+    d->tile_w = 30;
+    d->tile_h = 14;
+    d->shared_bytes = 34u * 18u * 48u;
+    return finish(dev, d, why);
+}
+
+bool conv_fp8_gate2_dispatch(const Device &dev, int c, int v, Dispatch *d, std::string *why)
+{
+    if (!dev.info().cm16_fp8 || (c != 48 && c != 64) || v < 0 || v >= kConvVariants)
+        return fail(why, "unsupported fp8 gate2");
+    if (c == 64 && v > 0) return fail(why, "single variant for c64 gate2");
+    const int warps = v == 0 ? 4 : 8;
+    *d = Dispatch{};
+    d->module = "c3_fp8_g2_c" + std::to_string(c) + "_v" + std::to_string(v);
+    d->subgroup = 32;
+    d->local_size = d->threads = (uint32_t)(warps * 32);
+    d->tile_w = 32;
+    d->tile_h = warps;
+    const uint32_t halo_b = (uint32_t)((d->tile_h + 2) * 34 * (c + 16));
+    const uint32_t stage_b = (uint32_t)(d->tile_h * 32 * (c + 8) * 2);
+    d->shared_bytes = halo_b > stage_b ? halo_b : stage_b;
+    return finish(dev, d, why);
+}
+
 bool concat_dispatch(const Device &dev, int c, int nsrc, Dispatch *d, std::string *why)
 {
     *d = Dispatch{};
@@ -167,6 +246,71 @@ std::vector<uint16_t> pack_vector(const float *v, int n, int npad)
     std::vector<uint16_t> out(npad, 0);
     for (int i = 0; i < n; i++) out[i] = ajinative::float_to_half_bits(v[i]);
     return out;
+}
+
+std::vector<float> pack_vector_f32(const float *v, int n, int npad)
+{
+    std::vector<float> out(npad, 0.0f);
+    for (int i = 0; i < n; i++) out[i] = v[i];
+    return out;
+}
+
+namespace {
+uint8_t float_to_fp8_e4m3(float x)
+{
+    if (!(x == x)) return 0;
+    uint32_t bits;
+    std::memcpy(&bits, &x, 4);
+    const uint8_t sign = (uint8_t)((bits >> 24) & 0x80u);
+    const float a = std::fabs(x);
+    if (a >= 448.0f) return sign | 0x7Eu;
+    if (a < 0.0009765625f) return sign;
+    uint32_t ab;
+    std::memcpy(&ab, &a, 4);
+    const int exp = (int)((ab >> 23) & 0xFFu) - 127;
+    const uint32_t mant = ab & 0x7FFFFFu;
+    if (exp < -6) {
+        const uint32_t shift = (uint32_t)(-6 - exp);
+        const uint32_t full = (1u << 23) | mant;
+        const uint32_t rshift = 20u + shift;
+        const uint32_t half = 1u << (rshift - 1u);
+        const uint32_t q = (full + half - 1u + ((full >> rshift) & 1u)) >> rshift;
+        if (q >= 8u) return sign | 0x08u;
+        return sign | (uint8_t)q;
+    }
+    const uint32_t half = 1u << 19;
+    uint32_t m3 = (mant + half - 1u + ((mant >> 20) & 1u)) >> 20;
+    int e4 = exp + 7;
+    if (m3 == 8u) {
+        m3 = 0;
+        e4++;
+    }
+    if (e4 > 15 || (e4 == 15 && m3 > 6)) return sign | 0x7Eu;
+    return sign | (uint8_t)((e4 << 3) | m3);
+}
+}  // namespace
+
+void pack_weights_fp8(const uint16_t *w, const float *bias, int taps, int cin, int cin_pad, int cout, int cout_pad,
+                      float in_scale, float out_scale, std::vector<uint8_t> *w_out, std::vector<float> *params_out)
+{
+    w_out->assign((size_t)taps * cout_pad * cin_pad, 0);
+    params_out->assign((size_t)2 * cout_pad, 0.0f);
+    for (int co = 0; co < cout; co++) {
+        float wmax = 1e-6f;
+        for (int t = 0; t < taps; t++)
+            for (int ci = 0; ci < cin; ci++) {
+                const float v = std::fabs(ajinative::half_bits_to_float(w[((size_t)t * cin + ci) * cout + co]));
+                if (v > wmax) wmax = v;
+            }
+        const float ws = 448.0f / wmax;
+        for (int t = 0; t < taps; t++)
+            for (int ci = 0; ci < cin; ci++) {
+                const float v = ajinative::half_bits_to_float(w[((size_t)t * cin + ci) * cout + co]);
+                (*w_out)[((size_t)t * cout_pad + co) * cin_pad + ci] = float_to_fp8_e4m3(v * ws);
+            }
+        (*params_out)[co] = out_scale / (ws * in_scale);
+        (*params_out)[cout_pad + co] = bias[co] * out_scale;
+    }
 }
 
 }  // namespace ajivk

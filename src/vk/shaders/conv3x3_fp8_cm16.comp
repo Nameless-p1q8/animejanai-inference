@@ -1,0 +1,211 @@
+#version 450
+// RDNA4 FP8 (E4M3) 3x3 conv (VK_EXT_shader_float8, 388.6 TFLOPS), TW=32 (HT=2).
+// Defines: CINP, COUTP (32|48|64), FP8_IN (0=FP16 input quantized in halo, 1=FP8 input),
+//          ACT (1=ReLU, 2=PReLU), FP8_OUT (0=FP16 output, 1=FP8 output), RWARPS, NWARPS, WR.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef FP8_IN
+#define FP8_IN 1
+#endif
+
+layout(local_size_x_id = 0) in;
+
+const int NTH = RWARPS * NWARPS * 32, TW = 32, HT = 2, TH = RWARPS * WR;
+const int CP16 = (CINP + 16) / 16, CP4 = CP16 * 4, HP = (TH + 2) * (TW + 2);
+#if FP8_OUT
+const int VPO = COUTP / 16, STP = (COUTP + 16) / 16, STP4 = STP * 4;
+#else
+const int VPO = COUTP / 8, STP = (COUTP + 8) / 8;
+#endif
+const int SM_U4 = HP * CP16 > TH * TW * STP ? HP * CP16 : TH * TW * STP;
+#if FP8_IN == 0
+shared fe4m3vec4 sm_f8[SM_U4 * 4];
+#else
+shared uvec4 sm[SM_U4];
+#endif
+
+// pad0 holds floatBitsToInt(in_scale) when FP8_IN == 0.
+layout(push_constant) uniform PC { int H; int W; int pad0; int pad1; } pc;
+layout(std430, binding = 0) readonly buffer Src { uvec4 src_v[]; };
+#if FP8_IN == 0
+layout(std430, binding = 2) writeonly buffer Dst { fe4m3vec4 dst_f8[]; };
+#else
+layout(std430, binding = 2) writeonly buffer Dst { uvec4 dst_v[]; };
+#endif
+layout(std430, binding = 3) readonly buffer Wt { uvec4 wt[]; };
+layout(std430, binding = 4) readonly buffer Params { float params[]; };
+#if ACT == 2
+layout(std430, binding = 5) readonly buffer Slope { float slope_f[]; };
+#endif
+
+#define ACC_T coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define A_T   coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B_T   coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+void main() {
+    const int KC = CINP / 16, NT = (COUTP / 16) / NWARPS;
+    const int tid = int(gl_LocalInvocationIndex), sg = int(gl_SubgroupID);
+    const int row0 = (sg / NWARPS) * WR, n_off = (sg % NWARPS) * NT;
+    const int tx0 = int(gl_WorkGroupID.x) * TW, ty0 = int(gl_WorkGroupID.y) * TH;
+    const int H = pc.H, W = pc.W;
+
+    // 1. Coalesced halo load
+#if FP8_IN == 0
+    {
+        const float in_scale = intBitsToFloat(pc.pad0);
+        const int VEC16 = CINP / 8, PSTEP = NTH / VEC16, ACTIVE = PSTEP * VEC16;
+        if (tid < ACTIVE) {
+            const int px0 = tid / VEC16, v = tid - px0 * VEC16;
+            for (int px = px0; px < HP; px += PSTEP) {
+                const int py = px / (TW + 2), pxx = px - py * (TW + 2);
+                const int yy = ty0 - 1 + py, xx = tx0 - 1 + pxx;
+                const uvec4 h = (yy >= 0 && yy < H && xx >= 0 && xx < W) ? src_v[(yy * W + xx) * VEC16 + v] : uvec4(0);
+                const f16vec2 p0 = unpackFloat2x16(h.x), p1 = unpackFloat2x16(h.y);
+                const f16vec2 p2 = unpackFloat2x16(h.z), p3 = unpackFloat2x16(h.w);
+                const int base = px * CP4 + v * 2;
+                sm_f8[base + 0] = fe4m3vec4(clamp(vec4(p0, p1) * in_scale, -448.0, 448.0));
+                sm_f8[base + 1] = fe4m3vec4(clamp(vec4(p2, p3) * in_scale, -448.0, 448.0));
+            }
+        }
+    }
+#else
+    {
+        const int VPI = CINP / 16, PSTEP = NTH / VPI, ACTIVE = PSTEP * VPI;
+        if (tid < ACTIVE) {
+            const int px0 = tid / VPI, v = tid - px0 * VPI, NLOAD = (HP + PSTEP - 1) / PSTEP;
+            if (NLOAD <= 6) {
+                uvec4 tmp[6];
+                [[unroll]] for (int k = 0; k < NLOAD; k++) {
+                    const int px = px0 + k * PSTEP;
+                    if (px < HP) {
+                        const int py = px / (TW + 2), pxx = px - py * (TW + 2);
+                        const int yy = ty0 - 1 + py, xx = tx0 - 1 + pxx;
+                        tmp[k] = (yy >= 0 && yy < H && xx >= 0 && xx < W) ? src_v[(yy * W + xx) * VPI + v] : uvec4(0);
+                    }
+                }
+                const int dst0 = px0 * CP16 + v;
+                [[unroll]] for (int k = 0; k < NLOAD; k++) {
+                    const int px = px0 + k * PSTEP;
+                    if (px < HP) sm[dst0 + k * (PSTEP * CP16)] = tmp[k];
+                }
+            } else {
+                for (int px = px0; px < HP; px += PSTEP) {
+                    const int py = px / (TW + 2), pxx = px - py * (TW + 2);
+                    const int yy = ty0 - 1 + py, xx = tx0 - 1 + pxx;
+                    sm[px * CP16 + v] = (yy >= 0 && yy < H && xx >= 0 && xx < W) ? src_v[(yy * W + xx) * VPI + v] : uvec4(0);
+                }
+            }
+        }
+    }
+#endif
+    barrier();
+
+    // 2. Implicit GEMM over 9 spatial taps on FP8 WMMA
+    ACC_T acc[WR][HT][NT];
+    [[unroll]] for (int i = 0; i < WR; i++)
+        [[unroll]] for (int h = 0; h < HT; h++)
+            [[unroll]] for (int n = 0; n < NT; n++) acc[i][h][n] = ACC_T(0.0);
+
+    [[dont_unroll]] for (int dy = 0; dy < 3; dy++) {
+        [[unroll]] for (int dx = 0; dx < 3; dx++) {
+            const int t = dy * 3 + dx;
+            [[unroll]] for (int kc = 0; kc < KC; kc++) {
+                B_T b[NT];
+                [[unroll]] for (int n = 0; n < NT; n++)
+                    coopMatLoad(b[n], wt, uint(((t * COUTP + (n_off + n) * 16) * CINP + kc * 16) / 16), uint(KC),
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (int i = 0; i < WR; i++) {
+                    [[unroll]] for (int h = 0; h < HT; h++) {
+                        A_T a;
+#if FP8_IN == 0
+                        coopMatLoad(a, sm_f8, uint(((row0 + i + dy) * (TW + 2) + h * 16 + dx) * CP4 + kc * 4), uint(CP4),
+                                    gl_CooperativeMatrixLayoutRowMajor);
+#else
+                        coopMatLoad(a, sm, uint(((row0 + i + dy) * (TW + 2) + h * 16 + dx) * CP16 + kc), uint(CP16),
+                                    gl_CooperativeMatrixLayoutRowMajor);
+#endif
+                        [[unroll]] for (int n = 0; n < NT; n++) acc[i][h][n] = coopMatMulAdd(a, b[n], acc[i][h][n]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Per-channel dequant + bias + activation -> LDS
+    barrier();
+    [[unroll]] for (int n = 0; n < NT; n++) {
+        const int ch = (n_off + n) * 16;
+        ACC_T sc, bm;
+        coopMatLoad(sc, params, uint(ch), 0u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(bm, params, uint(COUTP + ch), 0u, gl_CooperativeMatrixLayoutRowMajor);
+#if ACT == 2
+        ACC_T sl;
+        coopMatLoad(sl, slope_f, uint(ch), 0u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+        [[unroll]] for (int i = 0; i < WR; i++) {
+            [[unroll]] for (int h = 0; h < HT; h++) {
+#if FP8_OUT
+                coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> qo;
+                for (int e = 0; e < acc[i][h][n].length(); e++) {
+                    float v = acc[i][h][n][e] * sc[e] + bm[e];
+#if ACT == 1
+                    v = max(v, 0.0);
+#elif ACT == 2
+                    v = v >= 0.0 ? v : v * sl[e];
+#endif
+                    qo[e] = floate4m3_t(clamp(v, -448.0, 448.0));
+                }
+#if FP8_IN == 0
+                coopMatStore(qo, sm_f8, uint(((row0 + i) * TW + h * 16) * STP4 + (n_off + n) * 4), uint(STP4),
+                             gl_CooperativeMatrixLayoutRowMajor);
+#else
+                coopMatStore(qo, sm, uint(((row0 + i) * TW + h * 16) * STP + (n_off + n)), uint(STP),
+                             gl_CooperativeMatrixLayoutRowMajor);
+#endif
+#else
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> qo;
+                for (int e = 0; e < acc[i][h][n].length(); e++) {
+                    float v = acc[i][h][n][e] * sc[e] + bm[e];
+#if ACT == 1
+                    v = max(v, 0.0);
+#elif ACT == 2
+                    v = v >= 0.0 ? v : v * sl[e];
+#endif
+                    qo[e] = float16_t(v);
+                }
+                coopMatStore(qo, sm, uint(((row0 + i) * TW + h * 16) * STP + (n_off + n) * 2), uint(STP),
+                             gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            }
+        }
+    }
+
+    // 4. Coalesced output write
+    barrier();
+#if FP8_IN == 0
+    {
+        const int VEC4 = COUTP / 4, TOTAL_V = TH * TW * VEC4;
+        for (int q = tid; q < TOTAL_V; q += NTH) {
+            const int r = q / (TW * VEC4), rem = q - r * (TW * VEC4), px = rem / VEC4, v = rem - px * VEC4;
+            const int oy = ty0 + r, ox = tx0 + px;
+            if (oy < H && ox < W) dst_f8[(oy * W + ox) * VEC4 + v] = sm_f8[(r * TW + px) * STP4 + v];
+        }
+    }
+#else
+    {
+        const int TOTAL_V = TH * TW * VPO;
+        for (int q = tid; q < TOTAL_V; q += NTH) {
+            const int r = q / (TW * VPO), rem = q - r * (TW * VPO), px = rem / VPO, v = rem - px * VPO;
+            const int oy = ty0 + r, ox = tx0 + px;
+            if (oy < H && ox < W) dst_v[(oy * W + ox) * VPO + v] = sm[(r * TW + px) * STP + v];
+        }
+    }
+#endif
+}

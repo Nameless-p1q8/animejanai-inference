@@ -63,6 +63,7 @@ private:
         bool has_resid = false;
         bool in_norm = false;  // the bias buffer carries the input normalization (conv_common.glsl)
         bool out_clamp = false;  // a depth-to-space output clamped to [0, 1]
+        float fp8_in_scale = 0.0f;  // nonzero: pass floatBitsToInt(fp8_in_scale) in pc[2]
         VkDescriptorSet set = VK_NULL_HANDLE;
     };
     void record_step(VkCommandBuffer cb, const Step &st, int v, int W, int H) const;

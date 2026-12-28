@@ -33,7 +33,8 @@ struct Dispatch {
     uint32_t subgroup = 0;    // required subgroup size
     uint32_t shared_bytes = 0;
     uint32_t threads = 0;     // invocations per workgroup
-    int tile_h = 0;           // conv: output rows per workgroup (16 pixels wide)
+    int tile_h = 0;           // conv: output rows per workgroup
+    int tile_w = 16;          // conv: output columns per workgroup (16, 30, or 32)
     int tile_px = 0;          // concat: pixels per workgroup
 };
 
@@ -42,6 +43,10 @@ constexpr int kConvVariants = 2;
 // The dispatch for variant v (0 .. kConvVariants-1) of a conv / concat on family f, or false
 // (and *why) when no embedded module implements it or the device can't run it.
 bool conv_dispatch(const Device &dev, const ConvKey &k, int v, Dispatch *d, std::string *why);
+bool conv_head_fp8_dispatch(const Device &dev, const ConvKey &k, Dispatch *d, std::string *why);
+bool conv_fp8_dispatch(const Device &dev, int c, bool fp8_in, int act, bool fp8_out, int v, Dispatch *d, std::string *why);
+bool fused2_fp8_dispatch(const Device &dev, int c, bool fp8_in, int act, bool fp8_out, int w, Dispatch *d, std::string *why);
+bool conv_fp8_gate2_dispatch(const Device &dev, int c, int v, Dispatch *d, std::string *why);
 bool concat_dispatch(const Device &dev, int c, int nsrc, Dispatch *d, std::string *why);
 const char *conv_variant_name(Family f, int v);
 
@@ -53,6 +58,11 @@ std::vector<uint16_t> pack_weights(Family f, const uint16_t *w, int taps, int ci
                                    bool col_b = false);
 // n floats as fp16 bits, zero-padded to npad.
 std::vector<uint16_t> pack_vector(const float *v, int n, int npad);
+std::vector<float> pack_vector_f32(const float *v, int n, int npad);
+// Pack weights as per-output-channel scaled FP8 E4M3 column-major [taps][cout_pad][cin_pad]
+// and fill params_out with [cout_pad] dequant*out_scale followed by [cout_pad] bias*out_scale.
+void pack_weights_fp8(const uint16_t *w, const float *bias, int taps, int cin, int cin_pad, int cout, int cout_pad,
+                      float in_scale, float out_scale, std::vector<uint8_t> *w_out, std::vector<float> *params_out);
 
 }  // namespace ajivk
 

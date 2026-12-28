@@ -119,6 +119,13 @@ void st(Map m, uint pix, int c, float v)
     if (m.f32) arf[i] = v;
     else arh[i] = float16_t(v);
 }
+void sv8(Map m, uint pix, int v, float t[8])
+{
+    uvec4 q;
+    [[unroll]] for (int j = 0; j < 4; j++)
+        q[j] = packFloat2x16(f16vec2(float16_t(t[2 * j]), float16_t(t[2 * j + 1])));
+    arv[((m.base + pix * uint(m.stride)) >> 3) + uint(v)] = q;
+}
 
 float sigm(float v) { return 1.0 / (1.0 + exp(-v)); }
 
@@ -155,39 +162,62 @@ void main()
     // dw: thread = pixel x 8 channels; taps in the CUDA kernel's order (column, then row)
     const int H = prm(16), W = prm(17), C = prm(20), G = C / 8;
     if (p >= H * W * G) return;
-    const int c = (p % G) * 8, t = p / G, y = t / W, x = t % W;
+    const int gv = p % G, c = gv * 8, t = p / G, y = t / W, x = t % W;
     const Map mi = map(0), mo = map(1);
     const int wo = prm(30), bo = prm(31);
     float a[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    const bool vi = vec8(mi) && mi.off == 0;
     [[unroll]] for (int dx = 0; dx < 3; dx++)
         [[unroll]] for (int dy = 0; dy < 3; dy++) {
             const int yy = y + dy - 1, xx = x + dx - 1;
             if (yy < 0 || yy >= H || xx < 0 || xx >= W) continue;
             const uint pix = uint(yy * W + xx);
-            [[unroll]] for (int j = 0; j < 8; j++) a[j] += ld(mi, pix, c + j) * wf[wo + (c + j) * 9 + dy * 3 + dx];
+            if (vi) {
+                float q[8];
+                lv8(mi, pix, gv, q);
+                [[unroll]] for (int j = 0; j < 8; j++) a[j] += q[j] * wf[wo + (c + j) * 9 + dy * 3 + dx];
+            } else {
+                [[unroll]] for (int j = 0; j < 8; j++) a[j] += ld(mi, pix, c + j) * wf[wo + (c + j) * 9 + dy * 3 + dx];
+            }
         }
-    [[unroll]] for (int j = 0; j < 8; j++) {
-        if (bo >= 0) a[j] += wf[bo + c + j];
-        st(mo, uint(t), c + j, a[j]);
-    }
+    [[unroll]] for (int j = 0; j < 8; j++) if (bo >= 0) a[j] += wf[bo + c + j];
+    if (vec8(mo) && mo.off == 0) sv8(mo, uint(t), gv, a);
+    else [[unroll]] for (int j = 0; j < 8; j++) st(mo, uint(t), c + j, a[j]);
 #elif PASS == 2
     // pw: thread = pixel x 8 output channels; weights [K][N]
     const int M = prm(16), K = prm(20), N = prm(21), G = N / 8;
     if (p >= M * G) return;
-    const int n0 = (p % G) * 8, t = p / G;
+    const int gv = p % G, n0 = gv * 8, t = p / G;
     const Map ma = map(0), mo = map(1), m1 = map(2);
     const int wo = prm(30), bo = prm(31);
     float a[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for (int k = 0; k < K; k++) {
-        const float v = ld(ma, uint(t), k);
-        [[unroll]] for (int j = 0; j < 8; j++) a[j] += v * wf[wo + k * N + n0 + j];
+    if (vec8(ma) && ma.off == 0 && (K & 7) == 0) {
+        const int KG = K >> 3;
+        for (int kg = 0; kg < KG; kg++) {
+            float kv[8];
+            lv8(ma, uint(t), kg, kv);
+            [[unroll]] for (int kk = 0; kk < 8; kk++) {
+                const float v = kv[kk];
+                const int wrow = wo + (kg * 8 + kk) * N + n0;
+                [[unroll]] for (int j = 0; j < 8; j++) a[j] += v * wf[wrow + j];
+            }
+        }
+    } else {
+        for (int k = 0; k < K; k++) {
+            const float v = ld(ma, uint(t), k);
+            [[unroll]] for (int j = 0; j < 8; j++) a[j] += v * wf[wo + k * N + n0 + j];
+        }
     }
+    float r1[8];
+    const bool vr1 = !m1.none && vec8(m1) && m1.off == 0;
+    if (vr1) lv8(m1, uint(t), gv, r1);
     [[unroll]] for (int j = 0; j < 8; j++) {
         float v = a[j] + (bo >= 0 ? wf[bo + n0 + j] : 0.0);
-        if (!m1.none) v += ld(m1, uint(t), n0 + j);
-        v = v < 0.0 ? v * 0.2 : v;
-        st(mo, uint(t), n0 + j, v);
+        if (!m1.none) v += vr1 ? r1[j] : ld(m1, uint(t), n0 + j);
+        a[j] = v < 0.0 ? v * 0.2 : v;
     }
+    if (vec8(mo) && mo.off == 0) sv8(mo, uint(t), gv, a);
+    else [[unroll]] for (int j = 0; j < 8; j++) st(mo, uint(t), n0 + j, a[j]);
 #elif PASS == 3
     const int ih = prm(16), iw = prm(17), oh = prm(18), ow = prm(19), C = prm(20);
     if (p >= oh * ow) return;
@@ -195,6 +225,16 @@ void main()
     const bool add = prm(21) != 0;
     const float mx = prmf(22), my = prmf(23);
     const int y = p / ow, x = p % ow;
+    if (ih == oh && iw == ow) {
+        for (int ch = 0; ch < C; ch++) {
+            float v = ld(src, uint(p), ch);
+            if (ch == 0) v *= mx;
+            else if (ch == 1) v *= my;
+            if (add) v += ld(dst, uint(p), ch);
+            st(dst, uint(p), ch, v);
+        }
+        return;
+    }
     int y0, y1, x0, x1;
     float fy, fx;
     srcc(y, ih, float(oh) / float(ih), y0, y1, fy);
@@ -206,6 +246,23 @@ void main()
         ld16(src, b, C, vb);
         ld16(src, c, C, vc);
         ld16(src, d, C, vd);
+        if (vec8(dst) && dst.off == 0 && src.off == 0 && !add && (C == 8 || C == 16)) {
+            float o0[8];
+            [[unroll]] for (int j = 0; j < 8; j++) {
+                float v = (va[j] * (1.0 - fx) + vb[j] * fx) * (1.0 - fy) + (vc[j] * (1.0 - fx) + vd[j] * fx) * fy;
+                if (j == 0) v *= mx;
+                else if (j == 1) v *= my;
+                o0[j] = v;
+            }
+            sv8(dst, uint(p), 0, o0);
+            if (C == 16) {
+                float o1[8];
+                [[unroll]] for (int j = 0; j < 8; j++)
+                    o1[j] = (va[8 + j] * (1.0 - fx) + vb[8 + j] * fx) * (1.0 - fy) + (vc[8 + j] * (1.0 - fx) + vd[8 + j] * fx) * fy;
+                sv8(dst, uint(p), 1, o1);
+            }
+            return;
+        }
         [[unroll]] for (int j = 0; j < 16; j++) {
             const int ch = j - src.off;
             if (ch < 0 || ch >= C) continue;
@@ -253,7 +310,14 @@ void main()
             }
         }
     }
-    for (int c = 0; c < C; c++) st(dst, uint(p), c, acc[c] * (c == 0 ? mx : c == 1 ? my : 1.0));
+    acc[0] *= mx;
+    acc[1] *= my;
+    if (vec8(dst) && dst.off == 0 && (C == 7 || C == 8)) {
+        if (C == 7) acc[7] = 0.0;
+        sv8(dst, uint(p), 0, acc);
+    } else {
+        for (int c = 0; c < C; c++) st(dst, uint(p), c, acc[c]);
+    }
 #elif PASS == 5
     const int h = prm(16), w = prm(17), C = prm(20);
     if (p >= h * w) return;
@@ -278,9 +342,20 @@ void main()
             ld16(src, uint(iy[k] * w + ix[k]), C, q);
             [[unroll]] for (int j = 0; j < 16; j++) v[j] += wt[k] * q[j];
         }
-        [[unroll]] for (int j = 0; j < 16; j++) {
-            const int ch = j - src.off;
-            if (ch >= 0 && ch < C) st(dst, uint(p), ch, v[j]);
+        if (vec8(dst) && dst.off == 0 && src.off == 0 && (C == 8 || C == 16)) {
+            float o0[8];
+            [[unroll]] for (int j = 0; j < 8; j++) o0[j] = v[j];
+            sv8(dst, uint(p), 0, o0);
+            if (C == 16) {
+                float o1[8];
+                [[unroll]] for (int j = 0; j < 8; j++) o1[j] = v[8 + j];
+                sv8(dst, uint(p), 1, o1);
+            }
+        } else {
+            [[unroll]] for (int j = 0; j < 16; j++) {
+                const int ch = j - src.off;
+                if (ch >= 0 && ch < C) st(dst, uint(p), ch, v[j]);
+            }
         }
     } else {
         for (int ch = 0; ch < C; ch++) {
@@ -309,7 +384,8 @@ void main()
         o[3 + j] = (ld(feat, uint(y0 * w + x0), j) * (1.0 - fx) + ld(feat, uint(y0 * w + x1), j) * fx) * (1.0 - fy) +
                    (ld(feat, uint(y1 * w + x0), j) * (1.0 - fx) + ld(feat, uint(y1 * w + x1), j) * fx) * fy;
     o[7] = 0.0;
-    [[unroll]] for (int j = 0; j < 8; j++) st(dst, uint(p), j, o[j]);
+    if (vec8(dst) && dst.off == 0) sv8(dst, uint(p), 0, o);
+    else [[unroll]] for (int j = 0; j < 8; j++) st(dst, uint(p), j, o[j]);
 #elif PASS == 7
     const int h = prm(16), w = prm(17), H = prm(18), W = prm(19);
     if (p >= H * W) return;
@@ -341,14 +417,19 @@ void main()
         o1 += wt * q[1];
         o2 += wt * q[2];
     }
-    st(full, uint(p), 0, o0);
-    st(full, uint(p), 1, o1);
-    st(full, uint(p), 2, o2);
-    st(full, uint(p), 3, lg);
-    st(full, uint(p), 4, vs);
-    st(full, uint(p), 5, 0.0);
-    st(full, uint(p), 6, 0.0);
-    st(full, uint(p), 7, 0.0);
+    if (vec8(full) && full.off == 0) {
+        float fv[8] = float[8](o0, o1, o2, lg, vs, 0.0, 0.0, 0.0);
+        sv8(full, uint(p), 0, fv);
+    } else {
+        st(full, uint(p), 0, o0);
+        st(full, uint(p), 1, o1);
+        st(full, uint(p), 2, o2);
+        st(full, uint(p), 3, lg);
+        st(full, uint(p), 4, vs);
+        st(full, uint(p), 5, 0.0);
+        st(full, uint(p), 6, 0.0);
+        st(full, uint(p), 7, 0.0);
+    }
 #elif PASS == 8
     const int n = prm(16) * prm(17);
     if (p >= n) return;
@@ -380,7 +461,15 @@ void main()
     o[22] = fyv;
     o[23] = sqrt(fxv * fxv + fyv * fyv);
     o[24] = prmf(22);
-    [[unroll]] for (int c = 0; c < 32; c++) st(outm, uint(p), c, o[c]);
+    if (vec8(outm) && outm.off == 0) {
+        [[unroll]] for (int v = 0; v < 4; v++) {
+            float q[8];
+            [[unroll]] for (int j = 0; j < 8; j++) q[j] = o[v * 8 + j];
+            sv8(outm, uint(p), v, q);
+        }
+    } else {
+        [[unroll]] for (int c = 0; c < 32; c++) st(outm, uint(p), c, o[c]);
+    }
 #elif PASS == 10
     const int h2 = prm(16), w2 = prm(17), H = prm(18), W = prm(19), vch = prm(20);
     if (p >= H * W) return;
