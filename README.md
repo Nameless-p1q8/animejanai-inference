@@ -91,8 +91,6 @@ Every feature is gated by runtime hardware capability checks:
 
 Warm runs on an identical 240-frame 1080p anime clip (`av1_amf -quality balanced -rc cqp -qp_i 49 -qp_p 49`, `--pix-fmt yuv420p10`, `--no-reuse-held-frames`) across **official shipped VideoJaNai models**:
 
-![VideoJaNai 2.15.0 Stock DirectML vs AMD Optimizer v1.2.0 Speedup](docs/videojanai-amd-speedup.svg)
-
 | VideoJaNai Model / Workflow | Output | Stock 2.15.0 (DirectML) | v1.1.0 (FP16 cm16) | **v1.2.0 (FP8 + VCN Fast-Path)** | **Speedup vs Stock** | Est. 24-min Episode |
 |---|---|---:|---:|---:|---:|---:|
 | **`HD V3.1 Performance` (2×)** | 1080p → 4K 10-bit AV1 | 58.8 fps | 176.1 fps | **189.6 fps** | **3.22×** | 9.7 min → **3.0 min** |
@@ -108,8 +106,6 @@ Warm runs on an identical 240-frame 1080p anime clip (`av1_amf -quality balanced
 ### 2. mpv-AnimeJaNai 3.13.0 — Real-Time 1080p → 4K Playback
 
 Measured with real `mpv.exe --no-config --hwdec=d3d11va --vo=null --ao=null --untimed` on a 451-frame 1080p anime clip:
-
-![mpv-AnimeJaNai 3.13.0 Stock DirectML vs AMD Optimizer v1.2.0 Speedup](docs/mpv-amd-speedup.svg)
 
 | mpv-AnimeJaNai Profile | Output | Stock 3.13.0 (DirectML) | v1.1.0 (FP16 cm16) | **v1.2.0 (FP8 + Vec TFix)** | **Speedup vs Stock** |
 |---|---|---:|---:|---:|---:|
