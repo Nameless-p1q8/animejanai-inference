@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="448" viewBox="0 0 860 448" role="img" aria-label="mpv-AnimeJaNai 3.13.0 — Stock DirectML vs AMD Optimizer v1.2.0 (Real-Time)">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0d1117"/><stop offset="100%" stop-color="#111827"/></linearGradient>
+    <linearGradient id="optBar" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+  </defs>
+  <rect width="860" height="448" rx="12" fill="url(#bg)" stroke="#30363d" stroke-width="1"/>
+  <text x="24" y="34" fill="#f3f4f6" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="17.5" font-weight="700">mpv-AnimeJaNai 3.13.0 — Stock DirectML vs AMD Optimizer v1.2.0 (Real-Time)</text>
+  <text x="24" y="54" fill="#9ca3af" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="12">AMD Radeon RX 9070 XT (Windows 11, Adrenalin 26.12.1) • mpv.exe --hwdec=d3d11va --vo=null --untimed • 451f 1080p Anime</text>
+  <rect x="24" y="67" width="12" height="10" rx="2" fill="url(#optBar)"/>
+  <text x="42" y="76" fill="#e5e7eb" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">After: v1.2.0 (RDNA4 FP8/cm16 + Vectorized TemporalFix)</text>
+  <rect x="470" y="67" width="12" height="10" rx="2" fill="#f59e0b"/>
+  <text x="488" y="76" fill="#9ca3af" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Before: Stock mpv-AnimeJaNai 3.13.0 (DirectML)</text>
+  <text x="24" y="110" fill="#f3f4f6" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">HD V3.1 Performance (2x)</text>
+  <text x="24" y="126" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">1080p -&gt; 4K real-time</text>
+  <rect x="272" y="99" width="414.0" height="14" rx="3" fill="url(#optBar)"/>
+  <text x="694.0" y="110" fill="#f3f4f6" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">190.0 fps</text>
+  <rect x="272" y="117" width="203.1" height="12" rx="3" fill="#f59e0b" opacity="0.85"/>
+  <text x="483.1" y="127" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">93.2 fps</text>
+  <rect x="774" y="104" width="62" height="22" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="805" y="119" text-anchor="middle" fill="#34d399" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">2.04x</text>
+  <line x1="24" y1="140" x2="836" y2="140" stroke="#1f2937" stroke-width="1"/>
+  <text x="24" y="162" fill="#f3f4f6" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">HD V3.1 Balanced (2x)</text>
+  <text x="24" y="178" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">1080p -&gt; 4K real-time</text>
+  <rect x="272" y="151" width="242.7" height="14" rx="3" fill="url(#optBar)"/>
+  <text x="522.7" y="162" fill="#f3f4f6" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">111.4 fps</text>
+  <rect x="272" y="169" width="116.1" height="12" rx="3" fill="#f59e0b" opacity="0.85"/>
+  <text x="396.1" y="179" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">53.3 fps</text>
+  <rect x="774" y="156" width="62" height="22" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="805" y="171" text-anchor="middle" fill="#34d399" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">2.09x</text>
+  <line x1="24" y1="192" x2="836" y2="192" stroke="#1f2937" stroke-width="1"/>
+  <text x="24" y="214" fill="#f3f4f6" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">SD Compact (2x)</text>
+  <text x="24" y="230" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">1080p -&gt; 4K real-time</text>
+  <rect x="272" y="203" width="141.0" height="14" rx="3" fill="url(#optBar)"/>
+  <text x="421.0" y="214" fill="#f3f4f6" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">64.7 fps</text>
+  <rect x="272" y="221" width="57.7" height="12" rx="3" fill="#f59e0b" opacity="0.85"/>
+  <text x="337.7" y="231" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">26.5 fps</text>
+  <rect x="774" y="208" width="62" height="22" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="805" y="223" text-anchor="middle" fill="#34d399" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">2.44x</text>
+  <line x1="24" y1="244" x2="836" y2="244" stroke="#1f2937" stroke-width="1"/>
+  <text x="24" y="266" fill="#f3f4f6" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">TemporalFix s3 (1x)</text>
+  <text x="24" y="282" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">1080p real-time</text>
+  <rect x="272" y="255" width="106.3" height="14" rx="3" fill="url(#optBar)"/>
+  <text x="386.3" y="266" fill="#f3f4f6" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">48.8 fps</text>
+  <rect x="272" y="273" width="60.4" height="12" rx="3" fill="#f59e0b" opacity="0.85"/>
+  <text x="340.4" y="283" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">27.7 fps</text>
+  <rect x="774" y="260" width="62" height="22" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="805" y="275" text-anchor="middle" fill="#34d399" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">1.76x</text>
+  <line x1="24" y1="296" x2="836" y2="296" stroke="#1f2937" stroke-width="1"/>
+  <text x="24" y="318" fill="#f3f4f6" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">TemporalFix s3 + HD Perf (2x)</text>
+  <text x="24" y="334" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">1080p -&gt; 4K real-time</text>
+  <rect x="272" y="307" width="87.4" height="14" rx="3" fill="url(#optBar)"/>
+  <text x="367.4" y="318" fill="#f3f4f6" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">40.1 fps</text>
+  <rect x="272" y="325" width="48.4" height="12" rx="3" fill="#f59e0b" opacity="0.85"/>
+  <text x="328.4" y="335" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">22.2 fps</text>
+  <rect x="774" y="312" width="62" height="22" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="805" y="327" text-anchor="middle" fill="#34d399" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">1.81x</text>
+  <line x1="24" y1="348" x2="836" y2="348" stroke="#1f2937" stroke-width="1"/>
+  <text x="24" y="370" fill="#f3f4f6" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">RIFE v4.26 + HD Perf (2x+2x)</text>
+  <text x="24" y="386" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">1080p -&gt; 4K 48fps</text>
+  <rect x="272" y="359" width="226.0" height="14" rx="3" fill="url(#optBar)"/>
+  <text x="506.0" y="370" fill="#f3f4f6" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">103.7 fps</text>
+  <rect x="272" y="377" width="114.8" height="12" rx="3" fill="#f59e0b" opacity="0.85"/>
+  <text x="394.8" y="387" fill="#9ca3af" font-family="Consolas, ui-monospace, monospace" font-size="11">52.7 fps</text>
+  <rect x="774" y="364" width="62" height="22" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="805" y="379" text-anchor="middle" fill="#34d399" font-family="Consolas, ui-monospace, monospace" font-size="12" font-weight="700">1.97x</text>
+  <text x="24" y="434" fill="#6b7280" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Higher FPS is better • TemporalFix s3 + HD Perf jumps from 22.2 fps (stuttering) to 40.1 fps (smooth real-time 24fps playback)</text>
+</svg>
