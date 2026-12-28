@@ -58,6 +58,20 @@ uint64_t image_device_id(const ajivk::DeviceInfo &d)
     return d.index + 1;
 }
 
+// Match a Vulkan device against an aji_img_device.id (PCI address with bit 63 set, or LUID).
+bool matches_image_device_id(const ajivk::DeviceInfo &d, uint64_t id)
+{
+    if (id == 0) return true;
+    if (image_device_id(d) == id) return true;
+    if ((id & (1ull << 63)) == 0 && d.luid_valid) {
+        uint32_t lo, hi;
+        std::memcpy(&lo, d.luid, 4);
+        std::memcpy(&hi, d.luid + 4, 4);
+        if ((((uint64_t)hi << 32) | lo) == id) return true;
+    }
+    return false;
+}
+
 // The devices a kernel family runs on, discrete GPUs first (id 0 takes the first).
 std::vector<ajivk::DeviceInfo> usable_devices()
 {
@@ -515,7 +529,7 @@ extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_param
     const auto devs = usable_devices();
     const ajivk::DeviceInfo *pick = nullptr;
     for (const auto &d : devs)
-        if (p->device_id == 0 || image_device_id(d) == p->device_id) {
+        if (matches_image_device_id(d, p->device_id)) {
             pick = &d;
             break;
         }
@@ -655,4 +669,20 @@ extern "C" AJI_IMG_EXPORT int aji_img_native_probe(aji_img_ctx *c, const aji_img
     uint64_t total = 0;
     c->dev->memory(&out->device_free, &total);
     return AJI_IMG_OK;
+}
+
+// Returns 1 if the Vulkan device matching `device_id` (0 = first discrete GPU) is an
+// AMD RDNA3/4 hardware-WMMA GPU (DeviceInfo::cm16_col_b), 0 otherwise.
+// Used by the fork's DirectML->Vulkan drop-in bridge so only hardware-WMMA AMD GPUs
+// route AJI_IMG_DIRECTML / backend=DirectML through Vulkan cm16.
+extern "C" AJI_IMG_EXPORT int aji_img_vk_is_amd_wmma(uint64_t device_id)
+{
+    std::string why;
+    if (!ajivk::instance(&why)) return 0;
+    const auto devs = usable_devices();
+    for (const auto &d : devs) {
+        if (matches_image_device_id(d, device_id))
+            return d.cm16_col_b ? 1 : 0;
+    }
+    return 0;
 }

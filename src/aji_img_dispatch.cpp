@@ -15,6 +15,7 @@
 #include "core/runtime_packs.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <set>
 #include <string>
@@ -49,6 +50,8 @@ struct ImgBackend {
     int (*memory)(aji_img_ctx *, aji_img_model *, aji_img_memory *) = nullptr;
     // optional (libaji 0.29.0)
     int (*native_probe)(aji_img_ctx *, const aji_img_model_params *, aji_img_memory *) = nullptr;
+    // optional (fork AMD RDNA3/4 drop-in bridge in aji_vk)
+    int (*vk_is_amd_wmma)(uint64_t) = nullptr;
 };
 
 std::mutex g_mu;
@@ -137,6 +140,8 @@ ImgBackend *backend_for(int backend, std::string *err)
             *(void **)&b.memory = sym(b.lib, "aji_img_memory_get");
         if (ok)
             *(void **)&b.native_probe = sym(b.lib, "aji_img_native_probe");
+        if (ok)
+            *(void **)&b.vk_is_amd_wmma = sym(b.lib, "aji_img_vk_is_amd_wmma");
         if (!ok)
             b.lib = nullptr;  // leaked handle is harmless; never retried
     }
@@ -176,12 +181,20 @@ ImgBackend *serving(int backend, int *served, std::string *err, std::string *fir
 struct aji_img_ctx {
     ImgBackend *be;
     aji_img_ctx *inner;
+    // Optional lazy DirectML fallback when AJI_IMG_DIRECTML is served via aji_vk on AMD RDNA3/4
+    ImgBackend *fb_be = nullptr;
+    aji_img_ctx *fb_inner = nullptr;
+    aji_img_create_params fb_params = {};
+    std::string fb_cache_dir;
+    std::string last_err;
     std::mutex mu;
     std::set<aji_img_model *> models;
 };
 
 struct aji_img_model {
     aji_img_ctx *c;
+    ImgBackend *be;
+    aji_img_ctx *owner;
     aji_img_model *inner;
 };
 
@@ -207,12 +220,54 @@ extern "C" AJI_IMG_EXPORT int aji_img_release_device(int backend, uint64_t devic
 extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_params *p,
                                                       char *err, size_t err_size)
 {
+    if (!p) {
+        if (err && err_size)
+            snprintf(err, err_size, "no params");
+        return nullptr;
+    }
+
+    // Fork drop-in bridge for MangaJaNai GUI / MangaJaNaiCLI on AMD RDNA3/4:
+    // When AJI_IMG_DIRECTML is requested on an AMD hardware-WMMA GPU (and
+    // AJI_NO_AMD_VK_BRIDGE is not set), serve supported models via tuned Vulkan cm16
+    // (aji_vk) and lazily fall back to DirectML (aji_dml) for any model Vulkan cannot lower.
+    if (p->backend == AJI_IMG_DIRECTML && !std::getenv("AJI_NO_AMD_VK_BRIDGE")) {
+        std::string vk_err;
+        ImgBackend *vk_be = backend_for(AJI_IMG_VULKAN, &vk_err);
+        if (vk_be && vk_be->vk_is_amd_wmma && vk_be->vk_is_amd_wmma(p->device_id)) {
+            aji_img_create_params vkp = *p;
+            vkp.backend = AJI_IMG_VULKAN;
+            char vke[256] = {};
+            aji_img_ctx *vk_inner = vk_be->create(&vkp, vke, sizeof vke);
+            if (vk_inner) {
+                std::string dml_err;
+                ImgBackend *dml_be = backend_for(AJI_IMG_DIRECTML, &dml_err);
+                auto *ctx = new aji_img_ctx();
+                ctx->be = vk_be;
+                ctx->inner = vk_inner;
+                ctx->fb_be = dml_be;
+                ctx->fb_params = *p;
+                if (p->cache_dir) {
+                    ctx->fb_cache_dir = p->cache_dir;
+                    ctx->fb_params.cache_dir = ctx->fb_cache_dir.c_str();
+                } else {
+                    ctx->fb_params.cache_dir = nullptr;
+                }
+                ctx->fb_params.trtexec = nullptr;
+                ctx->fb_params.trtexec_env = nullptr;
+                if (p->log)
+                    p->log(p->log_opaque, 3,
+                           "AMD RDNA3/4 detected: using Vulkan cm16 (aji_vk) with automatic DirectML fallback.");
+                return ctx;
+            }
+        }
+    }
+
     std::string e, first_err;
     int served = 0;
-    ImgBackend *be = p ? serving(p->backend, &served, &e, &first_err) : nullptr;
+    ImgBackend *be = serving(p->backend, &served, &e, &first_err);
     if (!be) {
         if (err && err_size)
-            snprintf(err, err_size, "%s", p ? e.c_str() : "no params");
+            snprintf(err, err_size, "%s", e.c_str());
         return nullptr;
     }
     aji_img_create_params cp = *p;
@@ -231,7 +286,10 @@ extern "C" AJI_IMG_EXPORT aji_img_ctx *aji_img_create(const aji_img_create_param
     aji_img_ctx *inner = be->create(&cp, err, err_size);
     if (!inner)
         return nullptr;
-    return new aji_img_ctx{be, inner, {}, {}};
+    auto *ctx = new aji_img_ctx();
+    ctx->be = be;
+    ctx->inner = inner;
+    return ctx;
 }
 
 extern "C" AJI_IMG_EXPORT aji_img_model *aji_img_load(aji_img_ctx *c,
@@ -240,23 +298,56 @@ extern "C" AJI_IMG_EXPORT aji_img_model *aji_img_load(aji_img_ctx *c,
     if (!c)
         return nullptr;
     aji_img_model *inner = c->be->load(c->inner, p);
-    if (!inner)
-        return nullptr;
-    auto *m = new aji_img_model{c, inner};
-    std::lock_guard<std::mutex> lock(c->mu);
-    c->models.insert(m);
-    return m;
+    if (inner) {
+        auto *m = new aji_img_model{c, c->be, c->inner, inner};
+        std::lock_guard<std::mutex> lock(c->mu);
+        c->models.insert(m);
+        return m;
+    }
+
+    std::string primary_err = c->be->last_error(c->inner);
+    if (c->fb_be) {
+        aji_img_ctx *fb_inner = nullptr;
+        char fbe[256] = {};
+        {
+            std::lock_guard<std::mutex> lock(c->mu);
+            if (!c->fb_inner)
+                c->fb_inner = c->fb_be->create(&c->fb_params, fbe, sizeof fbe);
+            fb_inner = c->fb_inner;
+        }
+        if (fb_inner) {
+            if (c->fb_params.log) {
+                std::string msg = "Vulkan couldn't lower model (" + primary_err + "); falling back to DirectML.";
+                c->fb_params.log(c->fb_params.log_opaque, 2, msg.c_str());
+            }
+            aji_img_model *fb_model = c->fb_be->load(fb_inner, p);
+            if (fb_model) {
+                auto *m = new aji_img_model{c, c->fb_be, fb_inner, fb_model};
+                std::lock_guard<std::mutex> lock(c->mu);
+                c->models.insert(m);
+                return m;
+            }
+            primary_err += std::string("; DirectML fallback: ") + c->fb_be->last_error(fb_inner);
+        } else if (fbe[0]) {
+            primary_err += std::string("; DirectML fallback init: ") + fbe;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(c->mu);
+        c->last_err = primary_err;
+    }
+    return nullptr;
 }
 
 extern "C" AJI_IMG_EXPORT int aji_img_model_state(aji_img_model *m)
 {
-    return m ? m->c->be->state(m->inner) : AJI_IMG_STATE_FAILED;
+    return m ? m->be->state(m->inner) : AJI_IMG_STATE_FAILED;
 }
 
 extern "C" AJI_IMG_EXPORT int aji_img_model_info_get(aji_img_model *m,
                                                      aji_img_model_info *info)
 {
-    return m ? m->c->be->info(m->inner, info) : AJI_IMG_ERR_ARGS;
+    return m ? m->be->info(m->inner, info) : AJI_IMG_ERR_ARGS;
 }
 
 extern "C" AJI_IMG_EXPORT int aji_img_upscale(aji_img_model *m,
@@ -265,8 +356,14 @@ extern "C" AJI_IMG_EXPORT int aji_img_upscale(aji_img_model *m,
                                               aji_img_progress_fn progress,
                                               void *opaque)
 {
-    return m ? m->c->be->upscale(m->inner, in, out, progress, opaque)
-             : AJI_IMG_ERR_ARGS;
+    if (!m)
+        return AJI_IMG_ERR_ARGS;
+    int rc = m->be->upscale(m->inner, in, out, progress, opaque);
+    if (rc != AJI_IMG_OK && rc != AJI_IMG_CANCELLED) {
+        std::lock_guard<std::mutex> lock(m->c->mu);
+        m->c->last_err = m->be->last_error(m->owner);
+    }
+    return rc;
 }
 
 extern "C" AJI_IMG_EXPORT void aji_img_release(aji_img_model **pm)
@@ -278,22 +375,29 @@ extern "C" AJI_IMG_EXPORT void aji_img_release(aji_img_model **pm)
         std::lock_guard<std::mutex> lock(c->mu);
         c->models.erase(*pm);
     }
-    c->be->release(&(*pm)->inner);
+    (*pm)->be->release(&(*pm)->inner);
     delete *pm;
     *pm = nullptr;
 }
 
 extern "C" AJI_IMG_EXPORT const char *aji_img_last_error(aji_img_ctx *c)
 {
-    return c ? c->be->last_error(c->inner) : "no context";
+    if (!c)
+        return "no context";
+    std::lock_guard<std::mutex> lock(c->mu);
+    if (!c->last_err.empty())
+        return c->last_err.c_str();
+    return c->be->last_error(c->inner);
 }
 
 extern "C" AJI_IMG_EXPORT void aji_img_destroy(aji_img_ctx **pc)
 {
     if (!pc || !*pc)
         return;
-    // The backend destroys its models. Only their dispatcher handles remain.
+    // Each backend destroys its own models. Only their dispatcher handles remain.
     (*pc)->be->destroy(&(*pc)->inner);
+    if ((*pc)->fb_inner && (*pc)->fb_be)
+        (*pc)->fb_be->destroy(&(*pc)->fb_inner);
     for (auto *m : (*pc)->models)
         delete m;
     delete *pc;
@@ -305,9 +409,11 @@ extern "C" AJI_IMG_EXPORT int aji_img_memory_get(aji_img_ctx *c, aji_img_model *
 {
     if (!c || (m && m->c != c))
         return AJI_IMG_ERR_ARGS;
-    if (!c->be->memory)
+    ImgBackend *be = m ? m->be : c->be;
+    aji_img_ctx *owner = m ? m->owner : c->inner;
+    if (!be->memory)
         return AJI_IMG_ERR;
-    return c->be->memory(c->inner, m ? m->inner : nullptr, out);
+    return be->memory(owner, m ? m->inner : nullptr, out);
 }
 
 extern "C" AJI_IMG_EXPORT int aji_img_native_probe(aji_img_ctx *c, const aji_img_model_params *p,

@@ -1,6 +1,6 @@
-# VideoJaNai AMD Optimizer
+# VideoJaNai & MangaJaNai AMD Optimizer
 
-High-performance AMD RDNA3 / RDNA4 Vulkan (`cm16` WMMA) inference engine and zero-copy Windows `av1_amf` / `hevc_amf` offline encoding pipeline for **[VideoJaNai 2.15.0](https://github.com/the-database/VideoJaNai)** (and other `libaji` apps like **mpv-AnimeJaNai** and **MangaJaNai**), based on **[the-database/animejanai-inference](https://github.com/the-database/animejanai-inference)**.
+High-performance AMD RDNA3 / RDNA4 Vulkan (`cm16` WMMA) inference engine and zero-copy Windows `av1_amf` / `hevc_amf` offline encoding pipeline for **[VideoJaNai 2.15.0](https://github.com/the-database/VideoJaNai)** and **[MangaJaNai GUI 2.9.0 / MangaJaNaiCLI](https://github.com/the-database/MangaJaNaiGUI)** (and other `libaji` apps like **mpv-AnimeJaNai**), based on **[the-database/animejanai-inference](https://github.com/the-database/animejanai-inference)**.
 
 > **Disclosure:** The AMD Vulkan kernel optimizations, zero-copy Windows AMF encoding pipeline, benchmark tooling, and compatibility test suites in this repository were **implemented with the help of AI**, and were built, profiled, and verified directly on an **AMD Radeon RX 9070 XT** (Windows 11, Adrenalin 26.12.1) against FP32 CPU references, DirectML, and a 24-case VideoJaNai video-format test matrix.
 
@@ -13,25 +13,23 @@ All speedups below are measured against **Stock VideoJaNai 2.15.0 (DirectML)** �
 - **3.00× faster end-to-end 1080p → 4K 10-bit `av1_amf` encoding** on VideoJaNai's default `HD V3.1 Performance` model (`58.8 fps → 176.1 fps` sustained — cutting a 24-minute episode from ~9.7 min to ~3.2 min, bit-for-bit identical `PSNR = ∞` vs non-zerocopy), and **1.49× to 3.00× faster** across every shipped VideoJaNai model & workflow.
 - **1.13× to 4.17× faster pure GPU inference** than stock DirectML on every 1080p model (and up to **3.85× faster** at 480p), plus support for models DirectML cannot load (`fdat-m-2x` 1080p, `hat-l-4x`, `dat2-4x`).
 - **22% to 72% less peak VRAM** than stock DirectML across every 1080p model.
-- **Drop-in replacement for VideoJaNai 2.15.0** — keep `Backend = DirectML` in VideoJaNai and unsupported models still fall back to DirectML automatically.
+- **1.47× to 4.55× faster MangaJaNai & IllustrationJaNai page upscaling** on MangaJaNai GUI 2.9.0 / CLI (`4x FDAT-M`: **13.73 s → 3.02 s, 4.55×**; `2x FDAT-M`: **2.67 s → 0.79 s, 3.37×**; `2x ESRGAN`: **1.52 s → 0.86 s, 1.77×** with **76% less activation VRAM**; plus bf16 `HAT-L` / `DAT-2` support that DirectML cannot load).
+- **Drop-in replacement for both VideoJaNai 2.15.0 and MangaJaNai GUI 2.9.0** — keep `Backend = DirectML`; `aji.dll` automatically routes AMD RDNA3/4 hardware-WMMA GPUs to tuned Vulkan `cm16` and lazily falls back to real `aji_dml.dll` for any unsupported model (set `AJI_NO_AMD_VK_BRIDGE=1` to disable the bridge).
 - **Zero regressions to other GPUs** — every behavior change is gated to AMD (`0x1002`) GPUs reporting hardware WMMA support (`DeviceInfo::cm16_col_b` in `src/vk/device.cpp`); RDNA2 stays safely on `plain` and non-AMD shaders/defaults are untouched.
 
 ---
 
-## Quick Install (VideoJaNai 2.15.0 on Windows x64)
+## Quick Install (Windows x64 — VideoJaNai 2.15.0 & MangaJaNai GUI 2.9.0)
 
-1. Download **`VideoJaNai-AMD-Optimizer-win-x64.zip`** from the **[Releases](../../releases)** page.
-2. Open your VideoJaNai installation folder and navigate to:
-   ```text
-   VideoJaNai\animejanai\inference\
-   ```
-3. **Back up** the existing 4 files (`aji.dll`, `aji_vk.dll`, `aji_dml.dll`, `aji_encode.exe`), then copy the 4 files from the zip into `VideoJaNai\animejanai\inference\`.
-   *(Note: `aji_dml.dll` in the zip is a copy of our tuned `aji_vk.dll` — which includes both the tuned Vulkan `cm16` engine and automatic DirectML fallback — so VideoJaNai's existing **DirectML** backend button activates it automatically.)*
-4. Open VideoJaNai → **App Settings**:
-   - **Uncheck `Auto Update`** (otherwise updating VideoJaNai later will overwrite the tuned DLLs with stock files).
+Download **`VideoJaNai-MangaJaNai-AMD-Optimizer-win-x64.zip`** (~9 MB) from the **[Releases](../../releases)** page. It contains `aji.dll`, `aji_vk.dll`, `aji_dml.dll` (real DirectML fallback), and `aji_encode.exe`.
+
+### VideoJaNai 2.15.0
+1. Close VideoJaNai and open `VideoJaNai\animejanai\inference\`.
+2. **Back up** the existing `aji.dll`, `aji_vk.dll`, `aji_dml.dll`, and `aji_encode.exe`, then copy all 4 files from the zip into `VideoJaNai\animejanai\inference\`.
+3. Open VideoJaNai → **App Settings**:
+   - **Uncheck `Auto Update`** (so future updates don't overwrite the tuned files).
    - Keep **Backend = `DirectML`** and select your discrete AMD GPU.
-5. In **Output**:
-   - Pick **Encoder = `AMD`**, **Codec = `AV1`** (or `HEVC`), **Output format = `10-bit 4:2:0`**, and keep **Final Resize = `0 px` / `100%`** to stay on the zero-copy GPU path.
+4. In **Output**, pick **Encoder = `AMD`**, **Codec = `AV1`** (or `HEVC`), **Output format = `10-bit 4:2:0`**, and keep **Final Resize = `0 px` / `100%`** to stay on the zero-copy GPU path.
    - Recommended **FFmpeg Output Video Settings** for 10-bit AV1:
      - **Fastest (~150–185 fps on lightweight models, small file):**
        ```text
@@ -45,7 +43,13 @@ All speedups below are measured against **Stock VideoJaNai 2.15.0 (DirectML)** �
        ```text
        av1_amf -quality balanced -rc qvbr -qvbr_quality_level 22 -b:v 50M -maxrate 75M
        ```
-   - *(Note: `-qp_i` / `-qp_p` on `av1_amf` uses AV1's `1–255` scale, while `-qvbr_quality_level` uses `1–51`. On first run of a new model/resolution, `aji_vk` spends ~1–2 seconds auto-tuning tile variants and caches the result in a `.variants` file next to the model.)*
+
+### MangaJaNai GUI 2.9.0 / MangaJaNaiCLI
+1. Close MangaJaNai GUI and locate the folder containing `aji.dll` (inside your MangaJaNai installation directory alongside `aji_dml.dll` / `onnxruntime.dll` / `DirectML.dll`).
+2. **Back up** the existing `aji.dll`, `aji_vk.dll` (if present), and `aji_dml.dll`, then copy `aji.dll`, `aji_vk.dll`, and `aji_dml.dll` from the zip into that folder *(you don't need `aji_encode.exe` for MangaJaNai)*.
+3. Open MangaJaNai GUI → keep **Backend = `DirectML`** and select your discrete AMD GPU (and uncheck **Auto Update** if enabled).
+   - On AMD RDNA3/4 GPUs, `aji.dll` automatically runs MangaJaNai ESRGAN, IllustrationJaNai FDAT / HAT-L / DAT-2 / SPAN, and AnimeJaNai Compact models on tuned Vulkan `cm16`, and falls back automatically to `aji_dml.dll` for any model Vulkan cannot lower.
+   - *(Note: On first run of a new model/tile size, `aji_vk` spends ~1–2 seconds auto-tuning tile variants and caches the result in a `.variants` file next to the model. Set `AJI_NO_AMD_VK_BRIDGE=1` to bypass Vulkan and force stock DirectML.)*
 
 ---
 
@@ -91,6 +95,20 @@ Warm interleaved runs on an identical 240-frame 1080p anime clip (`av1_amf -qual
 | **`RIFE v4.26 + HD Perf` (2× + 2×)** | 1080p → 4K 48 fps 10-bit AV1 | 37.2 fps | **56.2 fps** | **1.51×** | 30.7 min → **20.3 min** |
 
 *Note: Zero-copy Vulkan `cm16` vs `--no-zerocopy` output is bit-for-bit identical (`PSNR = ∞`). With VideoJaNai's default held-frame reuse enabled, real anime episodes finish even faster.*
+
+### MangaJaNai & IllustrationJaNai Image Benchmark (`aji_image --backend dml`, 1024×1440 page)
+
+Measured end-to-end (model load + GPU tiling + upscale + save) on the same RX 9070 XT comparing Stock DirectML (`AJI_NO_AMD_VK_BRIDGE=1`) vs AMD Optimizer (`aji.dll` bridge → Vulkan `cm16`):
+
+| Model (1024×1440 page) | Output Size | Stock DirectML | **AMD Optimizer** | **Speedup** | Parity / Notes |
+|---|---|---:|---:|---:|---|
+| `2x_MangaJaNai_1600p_V1_ESRGAN` | 2048×2880 | 1.52 s | **0.86 s** | **1.77×** | 56.0 dB RGB; 256 vs 1,066 MB act VRAM (-76%) |
+| `4x_MangaJaNai_1600p_V1_ESRGAN` | 4096×5760 | 3.59 s | **2.45 s** | **1.47×** | Matches/beats `plain` vs DML on screentones |
+| `2x_IllustrationJaNai_V3detail_SPAN_S` | 2048×2880 | 0.46 s | **0.27 s** | **1.69×** | 56.9 dB vs DML |
+| `2x_IllustrationJaNai_V3detail_FDAT_M` | 2048×2880 | 2.67 s | **0.79 s** | **3.37×** | 59.3 dB vs DML (max 2 levels) |
+| `4x_IllustrationJaNai_V3detail_FDAT_M` | 4096×5760 | 13.73 s | **3.02 s** | **4.55×** | 60.4 dB vs DML |
+| `4x_IllustrationJaNai_V3detail_DAT2_bf16` | 4096×5760 | Fails (bf16 unsup) | **8.10 s** | **Runs!** | Full 24 MP page on Vulkan `cm16` |
+| `4x_IllustrationJaNai_V3detail_HAT_L_bf16` | 4096×5760 | Fails (bf16 unsup) | **18.88 s** | **Runs!** | Full 24 MP page on Vulkan `cm16` |
 
 ### Pure GPU Inference Suite — 1920×1080 Input (`bench/release_bench.py`, median of 3 fresh processes)
 

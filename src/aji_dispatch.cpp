@@ -358,7 +358,30 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     std::string packs;
     const bool vk = !strcmp(stem, "aji_vk");
     const bool qnn = !strcmp(stem, "aji_qnn");
-    bool loaded = load_backend(stem, &be, &err, &packs);
+    bool loaded = false;
+#ifdef _WIN32
+    // Fork drop-in bridge for VideoJaNai / mpv-AnimeJaNai on AMD RDNA3/4:
+    // When backend=DirectML is requested and aji_vk.dll is present on an AMD
+    // hardware-WMMA GPU (and AJI_NO_AMD_VK_BRIDGE is unset), serve it via aji_vk
+    // (which runs Vulkan cm16 for lowered models and falls back to DirectML for the rest).
+    if (!strcmp(stem, "aji_dml") && !std::getenv("AJI_NO_AMD_VK_BRIDGE")) {
+        aji_backend vk_be = {};
+        std::string vk_err, vk_packs;
+        if (load_backend("aji_vk", &vk_be, &vk_err, &vk_packs)) {
+            auto is_amd_wmma = (int (*)(uint64_t))lib_sym(vk_be.lib, "aji_img_vk_is_amd_wmma");
+            if (is_amd_wmma && is_amd_wmma(0)) {
+                be = vk_be;
+                packs = vk_packs;
+                stem = "aji_vk";
+                loaded = true;
+            } else {
+                lib_close(vk_be.lib);
+            }
+        }
+    }
+#endif
+    if (!loaded)
+        loaded = load_backend(stem, &be, &err, &packs);
     if (!loaded && !strcmp(stem, "aji_trt") &&
         load_cuda_instead(params, backend.c_str(), stem, err, &be, &packs)) {
         stem = "aji_cuda";
