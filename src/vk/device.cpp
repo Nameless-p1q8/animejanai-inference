@@ -163,9 +163,11 @@ DeviceInfo probe(VkPhysicalDevice p, uint32_t index)
         else if (!std::strcmp(e, "sg16")) d.family = d.sg16 ? Family::SG16 : Family::None;
         else if (!std::strcmp(e, "plain")) d.family = d.plain ? Family::PLAIN : Family::None;
     }
+    // RDNA4 FP8 (E4M3) WMMA trades ~15-20 dB vs exact FP16 for extra speed on SPANF3/Compact.
+    // Keep exact FP16 cm16 (62-66 dB vs FP32) as the default; opt in with AJI_VK_FP8=1.
     const char *fp8_env = std::getenv("AJI_VK_FP8");
-    const bool fp8_allowed = !(fp8_env && !std::strcmp(fp8_env, "0"));
-    d.cm16_fp8 = d.family == Family::CM16 && fp8_allowed && d.cm16_col_b && f8_ext && f.f8.shaderFloat8 &&
+    const bool fp8_enabled = fp8_env && !std::strcmp(fp8_env, "1");
+    d.cm16_fp8 = d.family == Family::CM16 && fp8_enabled && d.cm16_col_b && f8_ext && f.f8.shaderFloat8 &&
                  f.f8.shaderFloat8CooperativeMatrix && f.f12.storageBuffer8BitAccess;
     (void)kVendorIntel;
     return d;

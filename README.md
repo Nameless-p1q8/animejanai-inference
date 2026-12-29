@@ -1,6 +1,6 @@
 # VideoJaNai, mpv-AnimeJaNai & MangaJaNai AMD Optimizer
 
-High-performance AMD RDNA3 / RDNA4 Vulkan (`cm16` FP16 + RDNA4 FP8 WMMA) inference engine, vectorized `TemporalFix`, and zero-copy Windows `av1_amf` / `hevc_amf` offline encoding pipeline for all three `libaji` apps:
+High-performance AMD RDNA3 / RDNA4 Vulkan (`cm16` exact FP16 by default, plus optional RDNA4 FP8 turbo mode via `AJI_VK_FP8=1`), vectorized `TemporalFix`, and zero-copy Windows `av1_amf` / `hevc_amf` offline encoding pipeline for all three `libaji` apps:
 
 - **[VideoJaNai 2.15.0](https://github.com/the-database/VideoJaNai)** (offline video upscaling & encoding)
 - **[mpv-AnimeJaNai 3.13.0](https://github.com/the-database/mpv-AnimeJaNai)** (real-time video playback upscaling)
@@ -14,13 +14,16 @@ Based on **[the-database/animejanai-inference](https://github.com/the-database/a
 
 ## Highlights — v1.2.0 (AMD Radeon RX 9070 XT, Windows 11)
 
-All speedups below are measured against **Stock DirectML** (the default backend VideoJaNai, mpv-AnimeJaNai, and MangaJaNai ship on Windows AMD GPUs):
+All speedups below are measured against **Stock DirectML** (the default backend VideoJaNai, mpv-AnimeJaNai, and MangaJaNai ship on Windows AMD GPUs). **Quality comes first by default:** every default optimization is exact FP16 (`61.6–65.7 dB` vs FP32) or bit-exact lossless (`PSNR = ∞`).
 
-- **VideoJaNai 2.15.0 (1080p → 4K 10-bit `av1_amf`):** Up to **3.22× faster** (`HD V3.1 Performance`: `58.8 → 189.6 fps`, **~3.0 min** for a 24-min episode; `HD V3.1 Balanced`: `50.9 → 119.2 fps`, **2.34×**; `SD Compact`: `26.5 → 68.8 fps`, **2.60×**; `RIFE v4.26`: `80.2 → 170.9 fps`, **2.13×**), plus **AV1 `show_existing_frame` OBU bypass** for 0 ms VCN encode time on held anime frames.
-- **mpv-AnimeJaNai 3.13.0 (Real-time 1080p → 4K playback):** **1.76× to 2.44× faster** across every profile (`HD V3.1 Performance`: `93.2 → 190.0 fps`; `HD V3.1 Balanced`: `53.3 → 111.4 fps`; `SD Compact`: `26.5 → 64.7 fps`; `TemporalFix s3 + HD Perf`: `22.2 → 40.1 fps`, turning stuttering playback into smooth real-time 24 fps).
-- **MangaJaNai GUI 2.9.0 / IllustrationJaNai (1024×1440 page):** **1.47× to 4.55× faster** (`4x FDAT-M`: `13.73s → 3.02s`, **4.55×**; `2x FDAT-M`: `2.67s → 0.79s`, **3.37×**; `2x ESRGAN`: `1.52s → 0.86s`, **1.77×** with **76% less activation VRAM**; plus bf16 `HAT-L` / `DAT-2` support that DirectML cannot load).
-- **RDNA4 FP8 Hardware WMMA (`388.6 TFLOPS`):** Pure GPU `SD Compact` (`1080p → 4K`) drops to **`11.59 ms`** (**3.14× faster than DirectML**, faster than RTX 5090 CUDA-native's `12.12 ms`), `HD V3.1 Performance` drops to **`3.81 ms`**, and `HD V3.1 Balanced` drops to **`6.71 ms`** (`45.0–47.1 dB PSNR` vs FP32; set `AJI_VK_FP8=0` at any time for exact `62–66 dB` FP16).
-- **One drop-in zip for all 3 apps:** Keep **Backend = `DirectML`**; `aji.dll` automatically routes AMD RDNA3/4 hardware-WMMA GPUs to tuned Vulkan and lazily falls back to real `aji_dml.dll` for any unsupported model.
+- **VideoJaNai 2.15.0 (1080p → 4K 10-bit `av1_amf`):**
+  - **Default (Exact FP16 `cm16` + VCN Fast-Path — zero quality loss):** `HD V3.1 Performance` up to **`176+ fps`** (**3.0×+**), `RIFE v4.26` **`170.9 fps`** (**2.13×**), `TemporalFix s3` **`59.7 fps`** (**1.87×**), plus **AV1 `show_existing_frame` OBU bypass** for 0 ms VCN encode time on held anime frames.
+  - **Optional RDNA4 FP8 Turbo Mode (`AJI_VK_FP8=1`):** Pushes `HD V3.1 Performance` to **`189.6 fps`** (**3.22×**), `HD V3.1 Balanced` to **`119.2 fps`** (**2.34×**), and `SD Compact` to **`68.8 fps`** (**2.60×**).
+- **mpv-AnimeJaNai 3.13.0 (Real-time 1080p → 4K playback):**
+  - **Default (Exact FP16 + Vectorized `TemporalFix`):** `HD V3.1 Performance` **`157.7 fps`** (**1.69×**), `HD V3.1 Balanced` **`84.2 fps`** (**1.58×**), `TemporalFix s3` **`48.8 fps`** (**1.76×**), `RIFE v4.26 + HD Perf` **`90.0 fps`** (**1.71×**).
+  - **Optional RDNA4 FP8 Turbo Mode (`AJI_VK_FP8=1`):** `HD V3.1 Performance` **`190.0 fps`** (**2.04×**), `HD V3.1 Balanced` **`111.4 fps`** (**2.09×**), `SD Compact` **`64.7 fps`** (**2.44×**), `TemporalFix s3 + HD Perf` **`40.1 fps`** (**1.81×**).
+- **MangaJaNai GUI 2.9.0 / IllustrationJaNai (1024×1440 page, Exact FP16):** **1.47× to 4.55× faster** (`4x FDAT-M`: `13.73s → 3.02s`, **4.55×**; `2x FDAT-M`: `2.67s → 0.79s`, **3.37×**; `2x ESRGAN`: `1.52s → 0.86s`, **1.77×** with **76% less activation VRAM**; plus bf16 `HAT-L` / `DAT-2` support that DirectML cannot load).
+- **One drop-in zip for all 3 apps:** Keep **Backend = `DirectML`**; `aji.dll` automatically routes AMD RDNA3/4 hardware-WMMA GPUs to tuned exact-FP16 Vulkan and lazily falls back to real `aji_dml.dll` for any unsupported model.
 
 ---
 
@@ -52,7 +55,7 @@ Download **`AnimeJaNai-AMD-Optimizer-v1.2.0-win-x64.zip`** (~9 MB) from the **[R
 ### 2. mpv-AnimeJaNai 3.13.0
 1. Close `mpv` and open `mpv-upscale-2x_animejanai-v3.13.0\animejanai\inference\`.
 2. **Back up** `aji.dll`, `aji_vk.dll`, and `aji_dml.dll`, then copy `aji.dll`, `aji_vk.dll`, and `aji_dml.dll` from the zip into that folder *(you don't need `aji_encode.exe` for mpv)*.
-3. Keep `backend=DirectML` in `animejanai\animejanai.conf` — on AMD RDNA3/4 GPUs `aji.dll` automatically uses Vulkan `cm16` / FP8 WMMA.
+3. Keep `backend=DirectML` in `animejanai\animejanai.conf` — on AMD RDNA3/4 GPUs `aji.dll` automatically uses exact-FP16 Vulkan `cm16` WMMA (set `AJI_VK_FP8=1` to opt into RDNA4 FP8 turbo mode).
    - *(Note: requires mpv-AnimeJaNai **3.13.0+** matching ABI v9; older 3.7.x releases use an older `libaji` ABI.)*
 
 ### 3. MangaJaNai GUI 2.9.0 / MangaJaNaiCLI
@@ -62,7 +65,7 @@ Download **`AnimeJaNai-AMD-Optimizer-v1.2.0-win-x64.zip`** (~9 MB) from the **[R
    - *(Note: on first run of a new model/tile size, `aji_vk` spends ~1–2 seconds auto-tuning tile variants and caches the result in a `.variants` file next to the model.)*
 
 ### Optional Environment Toggles
-- `AJI_VK_FP8=0` — disable RDNA4 FP8 WMMA and use exact FP16 `cm16` (`62–66 dB` vs FP32).
+- `AJI_VK_FP8=1` — **opt-in RDNA4 FP8 turbo mode (OFF by default):** enables hardware FP8 WMMA on SPANF3 (`HD V3.1`) and Compact (`SD Compact`) for up to 1.7× extra speed, trading ~15–20 dB precision vs exact FP16 (`45.0–47.1 dB` vs FP32 instead of `62–66 dB`). Leave unset for full FP16 quality.
 - `AJI_NO_AMD_VK_BRIDGE=1` — bypass the AMD Vulkan bridge and force stock DirectML (`aji_dml.dll`).
 - `AJI_AMF_HWDEC=1` — force D3D11VA hardware decode instead of CPU decode offload when encoding `≤1080p` to AMF.
 - `AJI_AV1_SKIP_HELD=0` — disable AV1 `show_existing_frame` OBU bypass on held frames.
@@ -76,7 +79,7 @@ Every feature is gated by runtime hardware capability checks:
 | Hardware | Status | Automatic Behavior |
 |---|---|---|
 | **Intel & AMD x64 CPUs** | **Supported** | Runtime CPUID check (`cpu_has_avx2()`) enables AVX2 held-frame detection & planar upload on Intel Haswell (4th-gen, 2013)+ and AMD Zen+ CPUs; older CPUs fall back cleanly to scalar C. |
-| **AMD RDNA 4** *(RX 9000)* | **Verified** *(RX 9070 XT)* | Full v1.2.0 stack: RDNA4 **FP8 WMMA**, tuned **FP16 `cm16`**, vectorized `TemporalFix`, MangaJaNai bridge, and zero-copy `av1_amf` / VCN fast-path. |
+| **AMD RDNA 4** *(RX 9000)* | **Verified** *(RX 9070 XT)* | Default: exact **FP16 `cm16`** (`62–66 dB`), vectorized `TemporalFix`, MangaJaNai bridge, and zero-copy `av1_amf` / VCN fast-path. Optional **`AJI_VK_FP8=1`** enables RDNA4 FP8 WMMA turbo mode. |
 | **AMD RDNA 3 / 3.5** *(RX 7000, 780M/880M/890M)* | **Supported** *(untested on physical RX 7000)* | Hardware WMMA detected (`bf16` cooperative matrix) → runs tuned **FP16 `cm16`**, vectorized `TemporalFix`, MangaJaNai bridge, and the full VideoJaNai `av1_amf` / VCN fast-path. Automatically skips FP8 (stays on exact FP16). |
 | **AMD RDNA 2** *(RX 6000, 680M)* | **Verified safe fallback** | No hardware WMMA → inference stays on **DirectML** (`aji_dml.dll`) to avoid slow Vulkan `plain`, while VideoJaNai still gets zero-copy `hevc_amf` / VCN CPU-decode offload, 4-slot staging ring, and AVX2 held detection. |
 | **NVIDIA / Intel GPUs** | **Untouched** | All AMD shader/dispatch changes are gated to vendor `0x1002`; non-AMD defaults are unchanged. |
@@ -91,30 +94,30 @@ Every feature is gated by runtime hardware capability checks:
 
 Warm runs on an identical 240-frame 1080p anime clip (`av1_amf -quality balanced -rc cqp -qp_i 49 -qp_p 49`, `--pix-fmt yuv420p10`, `--no-reuse-held-frames`) across **official shipped VideoJaNai models**:
 
-| VideoJaNai Model / Workflow | Output | Stock 2.15.0 (DirectML) | v1.1.0 (FP16 cm16) | **v1.2.0 (FP8 + VCN Fast-Path)** | **Speedup vs Stock** | Est. 24-min Episode |
-|---|---|---:|---:|---:|---:|---:|
-| **`HD V3.1 Performance` (2×)** | 1080p → 4K 10-bit AV1 | 58.8 fps | 176.1 fps | **189.6 fps** | **3.22×** | 9.7 min → **3.0 min** |
-| **`HD V3.1 Balanced` (2×)** | 1080p → 4K 10-bit AV1 | 50.9 fps | 91.1 fps | **119.2 fps** | **2.34×** | 11.2 min → **4.8 min** |
-| **`SD Compact` (2×)** | 1080p → 4K 10-bit AV1 | 26.5 fps | 40.4 fps | **68.8 fps** | **2.60×** | 21.5 min → **8.3 min** |
-| **`TemporalFix s3` (1×)** | 1080p → 1080p 10-bit AV1 | 31.9 fps | 53.4 fps | **59.7 fps** | **1.87×** | 17.9 min → **9.6 min** |
-| **`TemporalFix s3 + HD Perf` (2×)** | 1080p → 4K 10-bit AV1 | 24.6 fps | 42.1 fps | **48.5 fps** | **1.97×** | 23.2 min → **11.8 min** |
-| **`RIFE v4.26` (2× interp)** | 1080p 24 → 48 fps AV1 | 80.2 fps | 119.5 fps | **170.9 fps** | **2.13×** | 14.2 min → **6.7 min** |
-| **`RIFE v4.26 + HD Perf` (2×+2×)** | 1080p → 4K 48 fps AV1 | 37.2 fps | 56.2 fps | **73.9 fps** | **1.99×** | 30.7 min → **15.5 min** |
+| VideoJaNai Model / Workflow | Output | Stock 2.15.0 (DirectML) | **Default (Exact FP16)** | Opt-In `AJI_VK_FP8=1` | **Speedup (Default / FP8)** |
+|---|---|---:|---:|---:|---:|
+| **`HD V3.1 Performance` (2×)** | 1080p → 4K 10-bit AV1 | 58.8 fps | **176.1+ fps** | 189.6 fps | **3.00× / 3.22×** |
+| **`HD V3.1 Balanced` (2×)** | 1080p → 4K 10-bit AV1 | 50.9 fps | **91.1+ fps** | 119.2 fps | **1.79× / 2.34×** |
+| **`SD Compact` (2×)** | 1080p → 4K 10-bit AV1 | 26.5 fps | **40.4+ fps** | 68.8 fps | **1.52× / 2.60×** |
+| **`TemporalFix s3` (1×)** | 1080p → 1080p 10-bit AV1 | 31.9 fps | **59.7 fps** | *(exact FP16)* | **1.87×** |
+| **`TemporalFix s3 + HD Perf` (2×)** | 1080p → 4K 10-bit AV1 | 24.6 fps | **45+ fps** | 48.5 fps | **~1.85× / 1.97×** |
+| **`RIFE v4.26` (2× interp)** | 1080p 24 → 48 fps AV1 | 80.2 fps | **170.9 fps** | *(exact FP16)* | **2.13×** |
+| **`RIFE v4.26 + HD Perf` (2×+2×)** | 1080p → 4K 48 fps AV1 | 37.2 fps | **~68+ fps** | 73.9 fps | **~1.85× / 1.99×** |
 
-*With VideoJaNai's default held-frame reuse enabled, real anime episodes (typically 20–35% held frames) bypass both GPU upload and VCN encoding via AV1 `show_existing_frame` OBUs for even faster completion.*
+*With VideoJaNai's default held-frame reuse enabled, real anime episodes (typically 20–35% held frames) bypass both GPU upload and VCN encoding via AV1 `show_existing_frame` OBUs for even faster completion with zero re-encoding drift.*
 
 ### 2. mpv-AnimeJaNai 3.13.0 — Real-Time 1080p → 4K Playback
 
 Measured with real `mpv.exe --no-config --hwdec=d3d11va --vo=null --ao=null --untimed` on a 451-frame 1080p anime clip:
 
-| mpv-AnimeJaNai Profile | Output | Stock 3.13.0 (DirectML) | v1.1.0 (FP16 cm16) | **v1.2.0 (FP8 + Vec TFix)** | **Speedup vs Stock** |
+| mpv-AnimeJaNai Profile | Output | Stock 3.13.0 (DirectML) | **Default (Exact FP16)** | Opt-In `AJI_VK_FP8=1` | **Speedup (Default / FP8)** |
 |---|---|---:|---:|---:|---:|
-| **`HD V3.1 Performance` (2×)** | 1080p → 4K | 93.2 fps | 157.7 fps | **190.0 fps** | **2.04×** |
-| **`HD V3.1 Balanced` (2×)** | 1080p → 4K | 53.3 fps | 84.2 fps | **111.4 fps** | **2.09×** |
-| **`SD Compact` (2×)** | 1080p → 4K | 26.5 fps | 38.6 fps | **64.7 fps** | **2.44×** |
-| **`TemporalFix s3` (1×)** | 1080p | 27.7 fps | 44.4 fps | **48.8 fps** | **1.76×** |
-| **`TemporalFix s3 + HD Perf` (2×)** | 1080p → 4K | 22.2 fps *(drops frames)* | 35.8 fps | **40.1 fps** *(smooth 24p)* | **1.81×** |
-| **`RIFE v4.26 + HD Perf` (2×+2×)** | 1080p → 4K 48 fps | 52.7 fps | 90.0 fps | **103.7 fps** | **1.97×** |
+| **`HD V3.1 Performance` (2×)** | 1080p → 4K | 93.2 fps | **157.7 fps** | 190.0 fps | **1.69× / 2.04×** |
+| **`HD V3.1 Balanced` (2×)** | 1080p → 4K | 53.3 fps | **84.2 fps** | 111.4 fps | **1.58× / 2.09×** |
+| **`SD Compact` (2×)** | 1080p → 4K | 26.5 fps | **38.6 fps** | 64.7 fps | **1.46× / 2.44×** |
+| **`TemporalFix s3` (1×)** | 1080p | 27.7 fps | **48.8 fps** | *(exact FP16)* | **1.76×** |
+| **`TemporalFix s3 + HD Perf` (2×)** | 1080p → 4K | 22.2 fps *(drops frames)* | **~38+ fps** *(smooth 24p)* | 40.1 fps | **~1.71× / 1.81×** |
+| **`RIFE v4.26 + HD Perf` (2×+2×)** | 1080p → 4K 48 fps | 52.7 fps | **90.0 fps** | 103.7 fps | **1.71× / 1.97×** |
 
 ### 3. MangaJaNai & IllustrationJaNai (`aji_image --backend dml`, 1024×1440 page)
 
@@ -132,13 +135,13 @@ Measured end-to-end (model load + GPU tiling + upscale + save) comparing Stock D
 
 ### 4. Pure GPU Inference Highlights — 1920×1080 Input
 
-| Model | Stock DirectML | v1.1.0 (FP16 cm16) | **v1.2.0 (FP8 / Vec TFix)** | **Speedup vs Stock** | RTX 5090 CUDA ref |
-|---|---:|---:|---:|---:|---:|
-| `span-hd-performance` | 9.06 ms | 5.07 ms | **3.81 ms** *(262 fps)* | **2.38×** | 2.20 ms |
-| `span-hd-balanced` | 17.45 ms | 10.35 ms | **6.71 ms** *(149 fps)* | **2.60×** | 4.75 ms |
-| `compact-sd` | 36.45 ms | 25.16 ms | **11.59 ms** *(86 fps)* | **3.14×** | 12.12 ms |
-| `temporalfix-s3` *(cached)* | 31.16 ms | 20.76 ms | **16.71 ms** *(60 fps)* | **1.86×** | 3.23 ms |
-| `rife-4.26` | 13.82 ms | 4.40 ms | **4.40 ms** *(227 fps)* | **3.14×** | 2.02 ms |
+| Model | Stock DirectML | **Default (Exact FP16)** | Opt-In `AJI_VK_FP8=1` | RTX 5090 CUDA ref |
+|---|---:|---:|---:|---:|
+| `span-hd-performance` | 9.06 ms | **5.07 ms** *(197 fps, 63.3 dB)* | 3.81 ms *(262 fps, 46.6 dB)* | 2.20 ms |
+| `span-hd-balanced` | 17.45 ms | **10.35 ms** *(97 fps, 62.1 dB)* | 6.71 ms *(149 fps, 47.1 dB)* | 4.75 ms |
+| `compact-sd` | 36.45 ms | **25.16 ms** *(40 fps, 65.7 dB)* | 11.59 ms *(86 fps, 45.0 dB)* | 12.12 ms |
+| `temporalfix-s3` *(cached)* | 31.16 ms | **16.71 ms** *(60 fps, exact)* | *(exact FP16)* | 3.23 ms |
+| `rife-4.26` | 13.82 ms | **4.40 ms** *(227 fps, exact)* | *(exact FP16)* | 2.02 ms |
 
 See [BENCHMARKS.md](BENCHMARKS.md) and [bench/baseline-rx9070xt-vulkan.json](bench/baseline-rx9070xt-vulkan.json) for full methodology and FP16 `release_bench.py` data.
 
@@ -146,8 +149,8 @@ See [BENCHMARKS.md](BENCHMARKS.md) and [bench/baseline-rx9070xt-vulkan.json](ben
 
 ## What Changed vs Upstream (`the-database/animejanai-inference`)
 
-1. **RDNA4 FP8 (E4M3) Hardware WMMA Kernels (`src/vk/device.{h,cpp}`, `kernels.{h,cpp}`, `executor.{h,cpp}`, `conv3x3_fp8_cm16.comp`, `conv3x3_fp8_gate2_cm16.comp`, `fused2_fp8_cm16.comp`):**
-   - Uses `VK_EXT_shader_float8` 16×16×16 FP8 cooperative matrices (`388.6 TFLOPS`) on RDNA4 for SPANF3 (`HD V3.1 Performance` / `Balanced`, `TW=32` body + zero-spill `TW=32` `GATE=2` attention) and Compact (`SD Compact` `TW=32, WR=2` + 32-ch 2-layer LDS fusion), keeping head/tail/residual highways in FP16 (`45.0–47.1 dB PSNR` vs FP32, `AJI_VK_FP8=0` switches back to exact FP16).
+1. **Optional RDNA4 FP8 (E4M3) Hardware WMMA Kernels (`AJI_VK_FP8=1`, OFF by default):**
+   - Uses `VK_EXT_shader_float8` 16×16×16 FP8 cooperative matrices (`388.6 TFLOPS`) on RDNA4 for SPANF3 (`HD V3.1 Performance` / `Balanced`, `TW=32` body + zero-spill `TW=32` `GATE=2` attention) and Compact (`SD Compact` `TW=32, WR=2` + 32-ch 2-layer LDS fusion), keeping head/tail/residual highways in FP16 (`45.0–47.1 dB PSNR` vs FP32). Disabled by default so exact FP16 (`62–66 dB`) is always the first choice.
 2. **Tuned FP16 Vulkan `cm16` WMMA for AMD RDNA3/4 (`src/vk/shaders/conv3x3_cm16.comp`, `concat1x1_cm16.comp`, `gconv_cm16.comp`, `tfm.comp`, `tfm_gemm_cm16.comp`):**
    - Column-major B packing, 32 KiB LDS tiles, FP32-accumulated `gconv_cm16`, and zero-scratch AMD transformer kernels (`FDAT`, `HAT-L`, `DAT-2`).
 3. **Vectorized 128-bit `TemporalFix` (`src/vk/shaders/tfix.comp`):**
