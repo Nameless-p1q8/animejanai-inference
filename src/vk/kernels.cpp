@@ -167,6 +167,24 @@ bool conv_fp8_gate2_dispatch(const Device &dev, int c, int v, Dispatch *d, std::
     return finish(dev, d, why);
 }
 
+bool conv_fp8_tail_dispatch(const Device &dev, int cinp, int v, Dispatch *d, std::string *why)
+{
+    if (!dev.info().cm16_fp8 || (cinp != 32 && cinp != 64) || v < 0 || v >= kConvVariants)
+        return fail(why, "unsupported fp8 tail");
+    const int warps = v == 0 ? 8 : 4;
+    const int wr = v == 0 ? 1 : 2;
+    *d = Dispatch{};
+    d->module = "c3_fp8_tail_c" + std::to_string(cinp) + "_v" + std::to_string(v);
+    d->subgroup = 32;
+    d->local_size = d->threads = (uint32_t)(warps * 32);
+    d->tile_w = 32;
+    d->tile_h = warps * wr;
+    const uint32_t halo_b = (uint32_t)((d->tile_h + 2) * 34 * (cinp + 16));
+    const uint32_t stage_b = (uint32_t)(d->tile_h * 32 * 24 * 2);
+    d->shared_bytes = halo_b > stage_b ? halo_b : stage_b;
+    return finish(dev, d, why);
+}
+
 bool concat_dispatch(const Device &dev, int c, int nsrc, Dispatch *d, std::string *why)
 {
     *d = Dispatch{};

@@ -47,6 +47,7 @@ bool conv_head_fp8_dispatch(const Device &dev, const ConvKey &k, Dispatch *d, st
 bool conv_fp8_dispatch(const Device &dev, int c, bool fp8_in, int act, bool fp8_out, int v, Dispatch *d, std::string *why);
 bool fused2_fp8_dispatch(const Device &dev, int c, bool fp8_in, int act, bool fp8_out, int w, Dispatch *d, std::string *why);
 bool conv_fp8_gate2_dispatch(const Device &dev, int c, int v, Dispatch *d, std::string *why);
+bool conv_fp8_tail_dispatch(const Device &dev, int cinp, int v, Dispatch *d, std::string *why);
 bool concat_dispatch(const Device &dev, int c, int nsrc, Dispatch *d, std::string *why);
 const char *conv_variant_name(Family f, int v);
 

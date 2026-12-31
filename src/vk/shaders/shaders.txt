@@ -1053,3 +1053,7 @@ c3_fp8_f2_c32_i1_a2_o0              fused2_fp8_cm16.comp     CH=32 FP8_IN=1 ACT=
 c3_fp8_g2_c48_v0                    conv3x3_fp8_gate2_cm16.comp CH=48 WARPS=4 WR=1
 c3_fp8_g2_c48_v1                    conv3x3_fp8_gate2_cm16.comp CH=48 WARPS=8 WR=1
 c3_fp8_g2_c64_v0                    conv3x3_fp8_gate2_cm16.comp CH=64 WARPS=4 WR=1
+c3_fp8_tail_c32_v0                  conv3x3_fp8_tail_cm16.comp  CINP=32 WARPS=8 WR=1
+c3_fp8_tail_c32_v1                  conv3x3_fp8_tail_cm16.comp  CINP=32 WARPS=4 WR=2
+c3_fp8_tail_c64_v0                  conv3x3_fp8_tail_cm16.comp  CINP=64 WARPS=8 WR=1
+c3_fp8_tail_c64_v1                  conv3x3_fp8_tail_cm16.comp  CINP=64 WARPS=4 WR=2

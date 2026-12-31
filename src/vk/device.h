@@ -126,7 +126,7 @@ public:
     VkDescriptorSetLayout set_layout() const { return set_layout_; }
     VkPipelineLayout pipeline_layout() const { return pipe_layout_; }
     static constexpr int kBindings = 8;
-    static constexpr uint32_t kPushBytes = 16;
+    static constexpr uint32_t kPushBytes = 32;
     // The compute pipeline for an embedded SPIR-V module (vk/spirv.h). local_size, when not 0,
     // is specialization constant 0; subgroup, when not 0, is required (full subgroups).
     // Cached by (module, local_size, subgroup); the Device owns it. Null and *why on failure.

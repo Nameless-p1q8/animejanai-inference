@@ -63,10 +63,13 @@ private:
         bool has_resid = false;
         bool in_norm = false;  // the bias buffer carries the input normalization (conv_common.glsl)
         bool out_clamp = false;  // a depth-to-space output clamped to [0, 1]
+        bool is_io = false;  // head (IN != 0) or tail (OUT != 0): accepts 32-byte strip push constants
+        bool is_tail = false;  // tail (OUT != 0): dispatch height can stop at crop_y1
         float fp8_in_scale = 0.0f;  // nonzero: pass floatBitsToInt(fp8_in_scale) in pc[2]
         VkDescriptorSet set = VK_NULL_HANDLE;
     };
-    void record_step(VkCommandBuffer cb, const Step &st, int v, int W, int H) const;
+    void record_step(VkCommandBuffer cb, const Step &st, int v, int W, int H, int sy0 = 0, int full_H = 0,
+                     int crop_y0 = 0, int crop_y1 = 0) const;
     Device &dev_;
     std::vector<Buffer> owned_;     // weights and feature buffers
     std::vector<Step> steps_;
@@ -80,6 +83,7 @@ private:
     std::vector<IoRef> io_refs_;  // descriptors that point at the model input / output
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     int H_ = 0, W_ = 0, out_w_ = 0, out_h_ = 0, u_ = 1;
+    int strip_h_ = 0, strip_halo_ = 0, buf_H_ = 0;  // AMD Infinity Cache horizontal strip tiling
     ajinative::InputGrid grid_;
     size_t bytes_ = 0, weight_bytes_ = 0;
     std::string desc_;

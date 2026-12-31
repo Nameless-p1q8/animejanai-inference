@@ -19,11 +19,22 @@ const int TW = 16, CP = CINP + 8, SP = COUTP + 8, HP = (TH + 2) * (TW + 2);
 const int SM_HALO = HP * CP / 8, SM_STAGE = TH * TW * SP / 8;
 const int SM_TOTAL = SM_HALO > SM_STAGE + SM_EXTRA ? SM_HALO : SM_STAGE + SM_EXTRA;
 
-// H, W: the conv resolution. has_resid: bit 0, a depth-to-space output adds the model input; bit 1,
-// it is clamped to [0, 1] after (a final Clip). in_norm:
+// H, W: the conv resolution (or strip height when strip-tiling). has_resid: bit 0, a depth-to-space
+// output adds the model input; bit 1, it is clamped to [0, 1] after (a final Clip). in_norm:
 // an NCHW input is normalized as it is loaded, (x - mean[c]) * scale[c], the six fp16 values after
 // the bias (bias_h[COUTP + c], bias_h[COUTP + 3 + c]).
+// For head/tail shaders (IN != 0 || OUT != 0), four extra ints support horizontal strip tiling
+// (AMD Infinity Cache blocking): when full_H == 0, whole-frame mode (sy0 = 0, full_H = H,
+// crop_y0 = 0, crop_y1 = H); otherwise the strip covers full-frame rows [sy0, sy0 + H) and the
+// tail writes only valid strip-local rows [crop_y0, crop_y1).
+#if IN != 0 || OUT != 0
+layout(push_constant) uniform PC {
+    int H; int W; int has_resid; int in_norm;
+    int sy0; int full_H; int crop_y0; int crop_y1;
+} pc;
+#else
 layout(push_constant) uniform PC { int H; int W; int has_resid; int in_norm; } pc;
+#endif
 
 #if IN == 0
 layout(std430, binding = 0) readonly buffer Src { uvec4 src_v[]; };      // NHWC [H][W][CINP]
@@ -103,11 +114,14 @@ void fill_halo(int tid, int nth, int tx0, int ty0, int H, int W)
     }
 #endif
 #elif IN == 1
+    const int fH = pc.full_H > 0 ? pc.full_H : H;
+    const int sy0 = pc.full_H > 0 ? pc.sy0 : 0;
+    const int plane = fH * W;
     for (int px = tid; px < HP; px += nth) {
-        const int yy = ty0 - 1 + px / (TW + 2), xx = tx0 - 1 + px % (TW + 2);
+        const int gy = sy0 + ty0 - 1 + px / (TW + 2), xx = tx0 - 1 + px % (TW + 2);
         uvec4 a = uvec4(0);
-        if (yy >= 0 && yy < H && xx >= 0 && xx < W) {
-            const int o = yy * W + xx, plane = H * W;
+        if (gy >= 0 && gy < fH && xx >= 0 && xx < W) {
+            const int o = gy * W + xx;
             vec3 v = vec3(float(src_h[o]), float(src_h[plane + o]), float(src_h[2 * plane + o]));
             if (pc.in_norm != 0)
                 for (int c = 0; c < 3; c++) v[c] = (v[c] - float(bias_h[COUTP + c])) * float(bias_h[COUTP + 3 + c]);
@@ -119,11 +133,14 @@ void fill_halo(int tid, int nth, int tx0, int ty0, int H, int W)
     }
 #else
     // pixel-unshuffle by 2: channel c*4 + ry*2 + rx (PyTorch order); (rx 0, 1) is one pair
+    const int fH = pc.full_H > 0 ? pc.full_H : H;
+    const int sy0 = pc.full_H > 0 ? pc.sy0 : 0;
+    const int W2 = 2 * W, H2 = 2 * fH;
     for (int px = tid; px < HP; px += nth) {
-        const int yy = ty0 - 1 + px / (TW + 2), xx = tx0 - 1 + px % (TW + 2);
+        const int gy = sy0 + ty0 - 1 + px / (TW + 2), xx = tx0 - 1 + px % (TW + 2);
         uvec4 a = uvec4(0), b = uvec4(0);
-        if (yy >= 0 && yy < H && xx >= 0 && xx < W) {
-            const int W2 = 2 * W, H2 = 2 * H, x2 = 2 * xx, y2 = 2 * yy;
+        if (gy >= 0 && gy < fH && xx >= 0 && xx < W) {
+            const int x2 = 2 * xx, y2 = 2 * gy;
             a.x = src_u[((0 * H2 + y2) * W2 + x2) >> 1];
             a.y = src_u[((0 * H2 + y2 + 1) * W2 + x2) >> 1];
             a.z = src_u[((1 * H2 + y2) * W2 + x2) >> 1];
@@ -204,34 +221,44 @@ void write_out(int tid, int nth, int tx0, int ty0, int H, int W)
 #elif OUT >= 3
     // odd factors (1, 3): one fp16 element per invocation (output rows may be odd lengths)
     const int R = OUT == 3 ? 1 : 3, CPR = TW * R;  // output columns per tile row
-    const int OH = R * H, OW = R * W;
+    const int fH = pc.full_H > 0 ? pc.full_H : H;
+    const int sy0 = pc.full_H > 0 ? pc.sy0 : 0;
+    const int cy0 = pc.full_H > 0 ? pc.crop_y0 : 0;
+    const int cy1 = pc.full_H > 0 ? pc.crop_y1 : H;
+    const int OH = R * fH, OW = R * W;
     const bool add = (pc.has_resid & 1) != 0, clampv = (pc.has_resid & 2) != 0;
     for (int q = tid; q < 3 * TH * R * CPR; q += nth) {
         const int e = q % CPR, ry = (q / CPR) % R, r = (q / (CPR * R)) % TH, c = q / (CPR * R * TH);
         const int oy = ty0 + r, lx = e / R, rx = e % R, ox = tx0 + lx;
-        if (oy >= H || ox >= W) continue;
+        if (oy < cy0 || oy >= cy1 || ox >= W) continue;
+        const int gy = sy0 + oy;
         const int h = (r * TW + lx) * SP + c * R * R + ry * R + rx;
         float v = unpackFloat2x16(sm_pair(h & ~1))[h & 1];
 #if GATE == 0
-        if (add) v += float(resid_h[(c * H + oy) * W + ox]);
+        if (add) v += float(resid_h[(c * fH + gy) * W + ox]);
 #endif
         if (clampv) v = clamp(v, 0.0, 1.0);
-        dst_h[(c * OH + R * oy + ry) * OW + R * tx0 + e] = float16_t(v);
+        dst_h[(c * OH + R * gy + ry) * OW + R * tx0 + e] = float16_t(v);
     }
 #else
     const int R = OUT == 1 ? 2 : 4, CPO = TW * R / 2;  // output pairs per tile row
-    const int OH = R * H, OW = R * W;
+    const int fH = pc.full_H > 0 ? pc.full_H : H;
+    const int sy0 = pc.full_H > 0 ? pc.sy0 : 0;
+    const int cy0 = pc.full_H > 0 ? pc.crop_y0 : 0;
+    const int cy1 = pc.full_H > 0 ? pc.crop_y1 : H;
+    const int OH = R * fH, OW = R * W;
     const bool add = (pc.has_resid & 1) != 0, clampv = (pc.has_resid & 2) != 0;
     for (int q = tid; q < 3 * TH * R * CPO; q += nth) {
         const int k = q % CPO, ry = (q / CPO) % R, r = (q / (CPO * R)) % TH, c = q / (CPO * R * TH);
         const int oy = ty0 + r, e = 2 * k, lx = e / R, rx = e % R, ox = tx0 + lx;
-        if (oy >= H || ox >= W) continue;
+        if (oy < cy0 || oy >= cy1 || ox >= W) continue;
+        const int gy = sy0 + oy;
         vec2 v = vec2(unpackFloat2x16(sm_pair((r * TW + lx) * SP + c * R * R + ry * R + rx)));
 #if GATE == 0
-        if (add) v += float(resid_h[(c * H + oy) * W + ox]);
+        if (add) v += float(resid_h[(c * fH + gy) * W + ox]);
 #endif
         if (clampv) v = clamp(v, vec2(0.0), vec2(1.0));
-        dst_u[((c * OH + R * oy + ry) * OW + R * tx0 + e) >> 1] = packFloat2x16(f16vec2(v));
+        dst_u[((c * OH + R * gy + ry) * OW + R * tx0 + e) >> 1] = packFloat2x16(f16vec2(v));
     }
 #endif
 }

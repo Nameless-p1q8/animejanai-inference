@@ -12,7 +12,7 @@ Based on **[the-database/animejanai-inference](https://github.com/the-database/a
 
 ---
 
-## Highlights — v1.2.0 (AMD Radeon RX 9070 XT, Windows 11)
+## Highlights — v1.2.1 (AMD Radeon RX 9070 XT, Windows 11)
 
 All speedups below are measured against **Stock DirectML** (the default backend VideoJaNai, mpv-AnimeJaNai, and MangaJaNai ship on Windows AMD GPUs). **Quality comes first by default:** every default optimization is exact FP16 (`61.6–65.7 dB` vs FP32) or bit-exact lossless (`PSNR = ∞`).
 
@@ -29,7 +29,7 @@ All speedups below are measured against **Stock DirectML** (the default backend 
 
 ## Quick Install (Windows x64 — All 3 Apps)
 
-Download **`AnimeJaNai-AMD-Optimizer-v1.2.0-win-x64.zip`** (~9 MB) from the **[Releases](../../releases)** page. It contains `aji.dll`, `aji_vk.dll`, `aji_dml.dll` (real DirectML fallback), and `aji_encode.exe`.
+Download **`AnimeJaNai-AMD-Optimizer-v1.2.1-win-x64.zip`** (~9 MB) from the **[Releases](../../releases)** page. It contains `aji.dll`, `aji_vk.dll`, `aji_dml.dll` (real DirectML fallback), and `aji_encode.exe`.
 
 ### 1. VideoJaNai 2.15.0
 1. Close VideoJaNai and open `VideoJaNai\animejanai\inference\`.
@@ -66,6 +66,7 @@ Download **`AnimeJaNai-AMD-Optimizer-v1.2.0-win-x64.zip`** (~9 MB) from the **[R
 
 ### Optional Environment Toggles
 - `AJI_VK_FP8=1` — **opt-in RDNA4 FP8 turbo mode (OFF by default):** enables hardware FP8 WMMA on SPANF3 (`HD V3.1`) and Compact (`SD Compact`) for up to 1.7× extra speed, trading ~15–20 dB precision vs exact FP16 (`45.0–47.1 dB` vs FP32 instead of `62–66 dB`). Leave unset for full FP16 quality.
+- `AJI_VK_STRIP_H=<N>` — **horizontal Infinity Cache strip tiling (100% bit-exact):** automatically enabled on AMD GPUs for memory-bandwidth-bound networks (`-50%` to `-63%` VRAM, up to `+18.6%` faster). Set `AJI_VK_STRIP_H=0` to disable, or set a height like `AJI_VK_STRIP_H=180` on 8 GB GPUs to cut activation VRAM by 50–80% on any model with zero quality loss.
 - `AJI_NO_AMD_VK_BRIDGE=1` — bypass the AMD Vulkan bridge and force stock DirectML (`aji_dml.dll`).
 - `AJI_AMF_HWDEC=1` — force D3D11VA hardware decode instead of CPU decode offload when encoding `≤1080p` to AMF.
 - `AJI_AV1_SKIP_HELD=0` — disable AV1 `show_existing_frame` OBU bypass on held frames.
@@ -137,7 +138,7 @@ Measured end-to-end (model load + GPU tiling + upscale + save) comparing Stock D
 
 | Model | Stock DirectML | **Default (Exact FP16)** | Opt-In `AJI_VK_FP8=1` | RTX 5090 CUDA ref |
 |---|---:|---:|---:|---:|
-| `span-hd-performance` | 9.06 ms | **5.07 ms** *(197 fps, 63.3 dB)* | 3.81 ms *(262 fps, 46.6 dB)* | 2.20 ms |
+| `span-hd-performance` | 9.06 ms | **5.07 ms** *(197 fps, 63.3 dB)* | **3.69 ms** *(271 fps, 46.4 dB, -50% VRAM)* | 2.20 ms |
 | `span-hd-balanced` | 17.45 ms | **10.35 ms** *(97 fps, 62.1 dB)* | 6.71 ms *(149 fps, 47.1 dB)* | 4.75 ms |
 | `compact-sd` | 36.45 ms | **25.16 ms** *(40 fps, 65.7 dB)* | 11.59 ms *(86 fps, 45.0 dB)* | 12.12 ms |
 | `temporalfix-s3` *(cached)* | 31.16 ms | **16.71 ms** *(60 fps, exact)* | *(exact FP16)* | 3.23 ms |
@@ -150,14 +151,16 @@ See [BENCHMARKS.md](BENCHMARKS.md) and [bench/baseline-rx9070xt-vulkan.json](ben
 ## What Changed vs Upstream (`the-database/animejanai-inference`)
 
 1. **Optional RDNA4 FP8 (E4M3) Hardware WMMA Kernels (`AJI_VK_FP8=1`, OFF by default):**
-   - Uses `VK_EXT_shader_float8` 16×16×16 FP8 cooperative matrices (`388.6 TFLOPS`) on RDNA4 for SPANF3 (`HD V3.1 Performance` / `Balanced`, `TW=32` body + zero-spill `TW=32` `GATE=2` attention) and Compact (`SD Compact` `TW=32, WR=2` + 32-ch 2-layer LDS fusion), keeping head/tail/residual highways in FP16 (`45.0–47.1 dB PSNR` vs FP32). Disabled by default so exact FP16 (`62–66 dB`) is always the first choice.
-2. **Tuned FP16 Vulkan `cm16` WMMA for AMD RDNA3/4 (`src/vk/shaders/conv3x3_cm16.comp`, `concat1x1_cm16.comp`, `gconv_cm16.comp`, `tfm.comp`, `tfm_gemm_cm16.comp`):**
+   - Uses `VK_EXT_shader_float8` 16×16×16 FP8 cooperative matrices (`388.6 TFLOPS`) on RDNA4 for SPANF3 (`HD V3.1 Performance` / `Balanced`, `TW=32` body + zero-spill `TW=32` `GATE=2` attention) and Compact (`SD Compact` `TW=32, WR=2`, 32-ch 2-layer LDS fusion, and direct FP8-input depth-to-space 2× tail `conv3x3_fp8_tail_cm16.comp` cutting tail time by 1.82×), keeping head/residual highways in FP16 (`45.0–47.1 dB PSNR` vs FP32). Disabled by default so exact FP16 (`62–66 dB`) is always the first choice.
+2. **Bit-Exact AMD Infinity Cache Horizontal Strip Tiling (`src/vk/executor.{h,cpp}`, `src/vk/shaders/conv_common.glsl`):**
+   - Splits eligible memory-bandwidth-bound networks into balanced horizontal strips with exact receptive-field overlap (`R_after` rows) so intermediate feature maps stay resident inside RDNA3/4's Infinity Cache while cutting activation VRAM by 50–63% with 100% bit-identical output (overridable via `AJI_VK_STRIP_H`).
+3. **Tuned FP16 Vulkan `cm16` WMMA for AMD RDNA3/4 (`src/vk/shaders/conv3x3_cm16.comp`, `concat1x1_cm16.comp`, `gconv_cm16.comp`, `tfm.comp`, `tfm_gemm_cm16.comp`):**
    - Column-major B packing, 32 KiB LDS tiles, FP32-accumulated `gconv_cm16`, and zero-scratch AMD transformer kernels (`FDAT`, `HAT-L`, `DAT-2`).
-3. **Vectorized 128-bit `TemporalFix` (`src/vk/shaders/tfix.comp`):**
+4. **Vectorized 128-bit `TemporalFix` (`src/vk/shaders/tfix.comp`):**
    - Replaced scalar 16-bit loads/stores with coalesced 128-bit `uvec4` transfers (`sv8`/`lv8`) across `dw`, `pw`, `conf_in`, `frame`, `full`, `down`, `resize`, and `warp` (bit-exact FP16/FP32, zero quality loss).
-4. **Unified AMD RDNA3/4 `DirectML → Vulkan` Drop-In Bridge (`src/aji_dispatch.cpp`, `src/aji_img_dispatch.cpp`, `src/aji_dml.cpp`):**
+5. **Unified AMD RDNA3/4 `DirectML → Vulkan` Drop-In Bridge (`src/aji_dispatch.cpp`, `src/aji_img_dispatch.cpp`, `src/aji_dml.cpp`):**
    - Allows VideoJaNai, mpv-AnimeJaNai, and MangaJaNai to stay on `Backend = DirectML` while automatically running supported models on tuned Vulkan and falling back to real `aji_dml.dll` for unsupported models or RDNA2 GPUs.
-5. **Zero-Copy Windows AMF & VCN Fast-Path (`CMakeLists.txt`, `src/encode.c`):**
+6. **Zero-Copy Windows AMF & VCN Fast-Path (`CMakeLists.txt`, `src/encode.c`):**
    - CUDA-free Windows x64 `aji_encode.exe` build, zero-copy D3D11 → `av1_amf`/`hevc_amf`/`h264_amf`, automatic 10-bit `bitdepth=10` injection, GPU `NV12 ↔ P010`, safe AMF pool rebind for RIFE-only chains, CPU decode offload for `≤1080p` AMF, 4-slot D3D11 staging ring with AVX2 planar packing, AVX2 pre-upload 8-bit held-frame detector, and AV1 `show_existing_frame` OBU bypass on held frames.
 
 ---

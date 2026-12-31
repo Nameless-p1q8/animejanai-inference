@@ -107,62 +107,8 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
     e->bytes_ += e->in_.size + e->out_.size;
 
     mark("input/output buffers");
-    // feature buffers, as the layout assigned them
-    std::vector<int> fbuf;
-    // Slack after each feature map: the cm16 kernels load a gate's block input 16 pixels at a
-    // time, and the last tile's columns past W run off the end.
-    // The overrun is up to 15 pixels of the widest feature map.
-    int widest = 16;
-    for (int c : plan.channels) widest = c > widest ? c : widest;
-    for (int c : L.cout_pad) widest = c > widest ? c : widest;
-    const size_t kSlack = (size_t)16 * widest * 2;
-    for (size_t need : L.buffer_bytes) {
-        Buffer b;
-        if (!dev.make_buffer(&b, need + kSlack, false, &reason)) return fail("feature buffer: " + reason);
-        fbuf.push_back((int)e->owned_.size());
-        e->owned_.push_back(b);
-        e->bytes_ += b.size;
-    }
-    auto tensor = [&](int t) -> VkBuffer {
-        if (t == kModelInput) return e->in_.buf;
-        if (t == kModelOutput) return e->out_.buf;
-        if (t >= 0 && t < (int)L.buffer.size() && L.buffer[t] >= 0) return e->owned_[fbuf[L.buffer[t]]].buf;
-        return dev.dummy();
-    };
-    auto upload_raw = [&](const void *data, size_t bytes, VkBuffer *out) -> bool {
-        Buffer b;
-        if (!dev.make_buffer(&b, bytes, false, &reason) || !dev.upload(b, data, bytes, &reason)) {
-            dev.destroy(b);
-            return false;
-        }
-        e->owned_.push_back(b);
-        e->bytes_ += b.size;
-        e->weight_bytes_ += b.size;
-        *out = b.buf;
-        return true;
-    };
-    auto upload = [&](const std::vector<uint16_t> &h, VkBuffer *out) -> bool {
-        return upload_raw(h.data(), h.size() * 2, out);
-    };
-    // norm: a step reading the normalized model input, whose mean and scale follow the bias
-    auto upload_conv = [&](const PlanWeights &pw, int cin_pad, int cout_pad, VkBuffer *w, VkBuffer *bias, VkBuffer *slope,
-                           const PlanStep *norm = nullptr) -> bool {
-        if (!upload(pack_weights(fam, pw.w.data(), pw.taps, pw.cin, cin_pad, pw.cout, cout_pad, dev.info().cm16_col_b), w))
-            return false;
-        std::vector<uint16_t> bv = pack_vector(pw.bias.data(), pw.cout, cout_pad);
-        if (norm) {
-            bv.resize((size_t)cout_pad + 8, 0);
-            for (int c = 0; c < 3; c++) {
-                bv[(size_t)cout_pad + c] = ajinative::float_to_half_bits(norm->in_mean[c]);
-                bv[(size_t)cout_pad + 3 + c] = ajinative::float_to_half_bits(norm->in_scale[c]);
-            }
-        }
-        if (!upload(bv, bias)) return false;
-        if (slope && !pw.slope.empty() && !upload(pack_vector(pw.slope.data(), pw.cout, cout_pad), slope)) return false;
-        return true;
-    };
-
-    // RDNA4 FP8 (E4M3) hardware WMMA + 2-layer LDS fusion:
+    // RDNA4 FP8 (E4M3) hardware WMMA + 2-layer LDS fusion (moved ahead of feature buffer
+    // allocation so horizontal strip tiling knows exact per-row FP8/FP16 working set sizes):
     //   1) Compact-style chains (C=32 or C=64, ACT=1|2, unshuffle=1, no gates):
     //      FP16 head (FP8_OUT=1) -> fused2_fp8 pairs (C=32) or TW=32 conv_fp8 (C=64) -> FP16 tail.
     //   2) SPANF3 gated blocks (C=48 or C=64, ACT=1, GATE=2):
@@ -181,6 +127,7 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
     std::vector<bool> span_conv2_fp8(plan.steps.size(), false);
     std::vector<bool> span_gate2_fp8(plan.steps.size(), false);
     std::vector<int> src_readers(nfeat, 0), other_readers(nfeat, 0), tbuf = L.buffer;
+    bool any_fused = false;
     if (dev.info().cm16_fp8) {
         int plain_body = 0;
         bool has_gate = false;
@@ -198,15 +145,15 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
             const bool act_ok = p.act == 1 || p.act == 2, w_ok = co == 32 || co == 64;
             const bool is_head = (p.in == 1 || p.in == 2) && p.out == 0 && p.gate == 0 && act_ok && ci == 16 && w_ok;
             const bool is_body = p.in == 0 && p.out == 0 && p.gate == 0 && act_ok && ci == co && w_ok;
+            const bool is_tail_fp8 = p.in == 0 && p.out == 1 && p.gate == 0 && p.act == 0 && (ci == 32 || ci == 64) && co == 16;
             if (is_body) plain_body++;
             if (p.dst >= 0 && (is_head || is_body)) prod_ok[p.dst] = true;
             if (p.resid >= 0) { non_fp8_read[p.resid] = true; other_readers[p.resid]++; }
             if (p.src >= 0) {
-                if (is_body) src_readers[p.src]++;
+                if (is_body || is_tail_fp8) src_readers[p.src]++;
                 else { non_fp8_read[p.src] = true; other_readers[p.src]++; }
             }
         }
-        bool any_fused = false;
         if (!has_gate && plain_body >= 4 && plan.unshuffle == 1) {
             for (int t = 0; t < nfeat; t++) tensor_fp8[t] = prod_ok[t] && !non_fp8_read[t] && src_readers[t] > 0;
             for (size_t i = 0; e->W_ >= 60 && i + 1 < plan.steps.size(); i++) {
@@ -259,58 +206,194 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
                 }
             }
         }
-        if (any_fused) {
-            // Re-color buffers on the post-fusion step graph so fused steps never alias src == dst.
-            struct FStep { int r[4] = {-1, -1, -1, -1}; int nr = 0; int dst = -1; };
-            std::vector<FStep> fs;
-            for (size_t i = 0; i < plan.steps.size(); i++) {
-                const PlanStep &p = plan.steps[i];
-                FStep s;
-                if (fuse_pair[i]) {
-                    s.r[0] = p.src; s.nr = 1; s.dst = plan.steps[i + 1].dst;
-                    i++;
-                } else if (p.kind == PlanStep::CONCAT) {
-                    for (int k = 0; k < p.nsrc && k < 4; k++) s.r[s.nr++] = p.srcs[k];
-                    s.dst = p.dst;
-                } else {
-                    s.r[s.nr++] = p.src;
-                    if (p.resid >= 0) s.r[s.nr++] = p.resid;
-                    s.dst = p.dst;
+    }
+
+    // AMD Infinity Cache horizontal strip tiling (100% bit-exact):
+    // Compute the exact vertical receptive-field radius R_after of all 3x3 convs after the head
+    // (the head reads real image halo rows directly from NCHW input, so its output has 0 border
+    // corruption). On memory-bandwidth-bound networks (C <= 48, or 64-ch gated SPAN in FP8) whose
+    // full-frame feature buffers overflow the 64 MiB Infinity Cache, split H into balanced strips
+    // with R_after-row overlap so ping-pong tensors stay L3-resident and VRAM drops proportionally.
+    // Compute-bound 64-ch networks stay whole-frame unless AJI_VK_STRIP_H=<N> is explicitly set.
+    e->buf_H_ = e->H_;
+    {
+        bool strip_ok = !plan.steps.empty() && e->H_ > 64;
+        bool has_gate = false, any_fp8 = false;
+        int max_ch = 0;
+        for (int t = 0; t < nfeat; t++) {
+            if (plan.channels[t] > max_ch) max_ch = plan.channels[t];
+            if (tensor_fp8[t]) any_fp8 = true;
+        }
+        std::vector<int> rad(nfeat, 0);
+        int r_after = 0;
+        size_t pair_row_bytes = 0;  // dominant 2-tensor working set per row (src + dst of body conv)
+        for (size_t i = 0; i < plan.steps.size(); i++) {
+            const PlanStep &p = plan.steps[i];
+            if (p.kind == PlanStep::CONCAT) {
+                has_gate = true;
+                int r = 0;
+                for (int k = 0; k < p.nsrc && k < 4; k++) {
+                    if (p.srcs[k] == kModelInput || p.srcs[k] == kModelOutput) strip_ok = false;
+                    if (p.srcs[k] >= 0 && rad[p.srcs[k]] > r) r = rad[p.srcs[k]];
                 }
-                fs.push_back(s);
-            }
-            std::vector<int> last(nfeat, -1);
-            for (int si = 0; si < (int)fs.size(); si++)
-                for (int k = 0; k < fs[si].nr; k++)
-                    if (fs[si].r[k] >= 0) last[fs[si].r[k]] = si;
-            std::vector<int> col(nfeat, -1), free_at;
-            for (int si = 0; si < (int)fs.size(); si++) {
-                const int d = fs[si].dst;
-                if (d < 0) continue;
-                int pick = -1;
-                for (int b = 0; b < (int)free_at.size(); b++) {
-                    if (free_at[b] >= si) continue;
-                    bool clash = false;
-                    for (int k = 0; k < fs[si].nr; k++)
-                        if (fs[si].r[k] >= 0 && col[fs[si].r[k]] == b) clash = true;
-                    if (!clash) { pick = b; break; }
+                if (p.dst == kModelOutput) strip_ok = false;
+                if (p.dst >= 0) rad[p.dst] = r;
+            } else {
+                if (p.gate != 0) has_gate = true;
+                if (p.src == kModelInput && p.in == 0) strip_ok = false;
+                if (p.dst == kModelOutput && p.out == 0) strip_ok = false;
+                if (p.resid == kModelInput && p.out == 0) strip_ok = false;
+                int r = 0;
+                if (p.in == 0) {
+                    if (p.src >= 0) r = rad[p.src] + 1;
+                    if (p.resid >= 0 && rad[p.resid] > r) r = rad[p.resid];
                 }
-                if (pick < 0) { pick = (int)free_at.size(); free_at.push_back(-1); }
-                col[d] = pick;
-                free_at[pick] = last[d] > si ? last[d] : si;
+                if (p.in == 0 && p.out == 0 && p.src >= 0 && p.dst >= 0) {
+                    size_t rb = (size_t)e->W_ * plan.channels[p.src] * (tensor_fp8[p.src] ? 1u : 2u) +
+                                (size_t)e->W_ * plan.channels[p.dst] * (tensor_fp8[p.dst] ? 1u : 2u);
+                    if (rb > pair_row_bytes) pair_row_bytes = rb;
+                }
+                if (p.dst >= 0) rad[p.dst] = r;
+                else if (p.dst == kModelOutput && r > r_after) r_after = r;
             }
-            size_t max_buf_bytes = 0;
-            for (size_t need : L.buffer_bytes) if (need > max_buf_bytes) max_buf_bytes = need;
-            while (fbuf.size() < free_at.size()) {
-                Buffer b;
-                if (!dev.make_buffer(&b, max_buf_bytes + kSlack, false, &reason)) return fail("feature buffer: " + reason);
-                fbuf.push_back((int)e->owned_.size());
-                e->owned_.push_back(b);
-                e->bytes_ += b.size;
+        }
+        const char *strip_env = std::getenv("AJI_VK_STRIP_H");
+        int want_strip = 0;
+        if (strip_ok) {
+            if (strip_env) {
+                want_strip = std::atoi(strip_env);
+            } else if (dev.info().vendor == 0x1002 && pair_row_bytes > 0) {
+                // Enable automatically only where 3-run alternating medians beat whole-frame on
+                // RDNA4: 32-ch Compact chains (FP16 & FP8, heavily BW-bound at 1080p) and 48-ch
+                // FP8 SPANF3 (keeps FP16 resid + FP8 body maps inside 64 MiB Infinity Cache).
+                const bool auto_strip = (max_ch <= 32 && !has_gate) || (max_ch <= 48 && has_gate && any_fp8);
+                constexpr size_t kCacheOverflow = 64u * 1024u * 1024u;
+                const size_t budget = (has_gate && any_fp8 && max_ch <= 48) ? (42u * 1024u * 1024u)
+                                                                            : (60u * 1024u * 1024u);
+                if (auto_strip && pair_row_bytes * (size_t)e->H_ > kCacheOverflow) {
+                    const int max_h = (int)(budget / pair_row_bytes);
+                    const int cand = max_h - 2 * r_after;
+                    if (cand >= 64 && cand >= 4 * r_after) want_strip = cand;
+                }
             }
-            tbuf = col;
+        }
+        if (strip_ok && want_strip > 0 && want_strip + 2 * r_after < e->H_) {
+            const int nstrips = (e->H_ + want_strip - 1) / want_strip;
+            if (nstrips >= 2) {
+                const int bal_h = (e->H_ + nstrips - 1) / nstrips;
+                const int max_sh = bal_h + 2 * r_after < e->H_ ? bal_h + 2 * r_after : e->H_;
+                if (max_sh < e->H_) {
+                    e->strip_h_ = bal_h;
+                    e->strip_halo_ = r_after;
+                    e->buf_H_ = max_sh;
+                }
+            }
         }
     }
+
+    // feature buffers, sized to buf_H_ (strip height when strip tiling is active, else H_)
+    std::vector<int> fbuf;
+    // Slack after each feature map: the cm16 kernels load a gate's block input 16 pixels at a
+    // time, and the last tile's columns past W run off the end.
+    // The overrun is up to 15 pixels of the widest feature map.
+    int widest = 16;
+    for (int c : plan.channels) widest = c > widest ? c : widest;
+    for (int c : L.cout_pad) widest = c > widest ? c : widest;
+    const size_t kSlack = (size_t)16 * widest * 2;
+    auto scale_buf_bytes = [&](size_t full_need) -> size_t {
+        return (full_need / (size_t)e->H_) * (size_t)e->buf_H_;
+    };
+    for (size_t need : L.buffer_bytes) {
+        Buffer b;
+        if (!dev.make_buffer(&b, scale_buf_bytes(need) + kSlack, false, &reason)) return fail("feature buffer: " + reason);
+        fbuf.push_back((int)e->owned_.size());
+        e->owned_.push_back(b);
+        e->bytes_ += b.size;
+    }
+    if (any_fused) {
+        // Re-color buffers on the post-fusion step graph so fused steps never alias src == dst.
+        struct FStep { int r[4] = {-1, -1, -1, -1}; int nr = 0; int dst = -1; };
+        std::vector<FStep> fs;
+        for (size_t i = 0; i < plan.steps.size(); i++) {
+            const PlanStep &p = plan.steps[i];
+            FStep s;
+            if (fuse_pair[i]) {
+                s.r[0] = p.src; s.nr = 1; s.dst = plan.steps[i + 1].dst;
+                i++;
+            } else if (p.kind == PlanStep::CONCAT) {
+                for (int k = 0; k < p.nsrc && k < 4; k++) s.r[s.nr++] = p.srcs[k];
+                s.dst = p.dst;
+            } else {
+                s.r[s.nr++] = p.src;
+                if (p.resid >= 0) s.r[s.nr++] = p.resid;
+                s.dst = p.dst;
+            }
+            fs.push_back(s);
+        }
+        std::vector<int> last(nfeat, -1);
+        for (int si = 0; si < (int)fs.size(); si++)
+            for (int k = 0; k < fs[si].nr; k++)
+                if (fs[si].r[k] >= 0) last[fs[si].r[k]] = si;
+        std::vector<int> col(nfeat, -1), free_at;
+        for (int si = 0; si < (int)fs.size(); si++) {
+            const int d = fs[si].dst;
+            if (d < 0) continue;
+            int pick = -1;
+            for (int b = 0; b < (int)free_at.size(); b++) {
+                if (free_at[b] >= si) continue;
+                bool clash = false;
+                for (int k = 0; k < fs[si].nr; k++)
+                    if (fs[si].r[k] >= 0 && col[fs[si].r[k]] == b) clash = true;
+                if (!clash) { pick = b; break; }
+            }
+            if (pick < 0) { pick = (int)free_at.size(); free_at.push_back(-1); }
+            col[d] = pick;
+            free_at[pick] = last[d] > si ? last[d] : si;
+        }
+        size_t max_buf_bytes = 0;
+        for (size_t need : L.buffer_bytes) if (need > max_buf_bytes) max_buf_bytes = need;
+        while (fbuf.size() < free_at.size()) {
+            Buffer b;
+            if (!dev.make_buffer(&b, scale_buf_bytes(max_buf_bytes) + kSlack, false, &reason))
+                return fail("feature buffer: " + reason);
+            fbuf.push_back((int)e->owned_.size());
+            e->owned_.push_back(b);
+            e->bytes_ += b.size;
+        }
+        tbuf = col;
+    }
+    auto upload_raw = [&](const void *data, size_t bytes, VkBuffer *out) -> bool {
+        Buffer b;
+        if (!dev.make_buffer(&b, bytes, false, &reason) || !dev.upload(b, data, bytes, &reason)) {
+            dev.destroy(b);
+            return false;
+        }
+        e->owned_.push_back(b);
+        e->bytes_ += b.size;
+        e->weight_bytes_ += b.size;
+        *out = b.buf;
+        return true;
+    };
+    auto upload = [&](const std::vector<uint16_t> &h, VkBuffer *out) -> bool {
+        return upload_raw(h.data(), h.size() * 2, out);
+    };
+    // norm: a step reading the normalized model input, whose mean and scale follow the bias
+    auto upload_conv = [&](const PlanWeights &pw, int cin_pad, int cout_pad, VkBuffer *w, VkBuffer *bias, VkBuffer *slope,
+                           const PlanStep *norm = nullptr) -> bool {
+        if (!upload(pack_weights(fam, pw.w.data(), pw.taps, pw.cin, cin_pad, pw.cout, cout_pad, dev.info().cm16_col_b), w))
+            return false;
+        std::vector<uint16_t> bv = pack_vector(pw.bias.data(), pw.cout, cout_pad);
+        if (norm) {
+            bv.resize((size_t)cout_pad + 8, 0);
+            for (int c = 0; c < 3; c++) {
+                bv[(size_t)cout_pad + c] = ajinative::float_to_half_bits(norm->in_mean[c]);
+                bv[(size_t)cout_pad + 3 + c] = ajinative::float_to_half_bits(norm->in_scale[c]);
+            }
+        }
+        if (!upload(bv, bias)) return false;
+        if (slope && !pw.slope.empty() && !upload(pack_vector(pw.slope.data(), pw.cout, cout_pad), slope)) return false;
+        return true;
+    };
     auto tensor_mapped = [&](int t) -> VkBuffer {
         if (t == kModelInput) return e->in_.buf;
         if (t == kModelOutput) return e->out_.buf;
@@ -354,6 +437,8 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
             const bool is_body_fp8 = span_conv1_fp8[i] || span_conv2_fp8[i] ||
                                      (dev.info().cm16_fp8 && src_fp8 && p.in == 0 && p.out == 0 && p.gate == 0 &&
                                       (p.act == 1 || p.act == 2) && k.cinp == k.coutp && (k.cinp == 32 || k.cinp == 64));
+            const bool is_tail_fp8 = dev.info().cm16_fp8 && src_fp8 && p.in == 0 && p.out == 1 && p.gate == 0 &&
+                                     p.act == 0 && (k.cinp == 32 || k.cinp == 64) && k.coutp == 16;
             if (fuse_pair[i]) {
                 const PlanStep &p2 = plan.steps[i + 1];
                 const int ch = k.cinp;
@@ -427,6 +512,28 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
                     const std::vector<float> sl = pack_vector_f32(p.w.slope.data(), p.w.cout, k.coutp);
                     if (!upload_raw(sl.data(), sl.size() * 4, &b[5])) return fail("fp8 slope: " + reason);
                 }
+            } else if (is_tail_fp8) {
+                st.nvar = 0;
+                std::string first;
+                for (int v = 0; v < kConvVariants; v++) {
+                    std::string fw;
+                    if (conv_fp8_tail_dispatch(dev, k.cinp, v, &st.disp[st.nvar], &fw)) st.nvar++;
+                    else if (first.empty()) first = fw;
+                }
+                if (st.nvar == 0) return fail("fp8 tail: " + first);
+                b[0] = tensor_mapped(p.src);
+                b[1] = tensor_mapped(p.resid);
+                b[2] = tensor_mapped(p.dst);
+                st.has_resid = p.resid != -1;
+                st.out_clamp = p.out_clamp;
+                st.is_io = true;
+                st.is_tail = true;
+                std::vector<uint8_t> w8;
+                std::vector<float> prm;
+                pack_weights_fp8(p.w.w.data(), p.w.bias.data(), p.w.taps, p.w.cin, k.cinp, p.w.cout, k.coutp,
+                                 kFp8CompactScale, 1.0f, &w8, &prm);
+                if (!upload_raw(w8.data(), w8.size(), &b[3]) || !upload_raw(prm.data(), prm.size() * 4, &b[4]))
+                    return fail("fp8 tail weights: " + reason);
             } else {
                 st.nvar = 0;
                 std::string first;
@@ -446,6 +553,8 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
                 st.has_resid = p.resid != -1;
                 st.in_norm = p.in_norm && p.in != (int)ajinative::Input::NHWC;
                 st.out_clamp = p.out_clamp && p.out != (int)ajinative::Output::NHWC;
+                st.is_io = p.in != 0 || p.out != 0;
+                st.is_tail = p.out != 0;
                 if (!upload_conv(p.w, k.cinp, k.coutp, &b[3], &b[4], &b[5], st.in_norm ? &p : nullptr)) return fail("weights: " + reason);
                 if (p.gate == (int)ajinative::Gate::Tanh1x1 &&
                     !upload_conv(p.att, p.att.cin, p.att.cout, &b[6], &b[7], nullptr))
@@ -500,9 +609,14 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
         if (qp) vkDestroyQueryPool(dev.device(), qp, nullptr);
         return fail(m);
     };
-    const std::string size = "@" + std::to_string(e->W_) + "x" + std::to_string(e->H_);
+    const std::string size = "@" + std::to_string(e->W_) + "x" + std::to_string(e->buf_H_);
     std::map<std::string, std::pair<int, double>> timed;  // this create's timings
     char line[256];
+    if (e->strip_h_ > 0) {
+        std::snprintf(line, sizeof line, "strips: %d rows (+%d halo, buf %d / %d)\n", e->strip_h_, e->strip_halo_,
+                      e->buf_H_, e->H_);
+        e->desc_ += line;
+    }
     for (size_t i = 0; i < e->steps_.size(); i++) {
         Step &st = e->steps_[i];
         const std::string &m0 = st.disp[0].module;
@@ -533,9 +647,11 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
                     constexpr int kWarm = 2, kRuns = 8;
                     VkCommandBuffer cb = dev.begin();
                     vkCmdResetQueryPool(cb, qp, 0, 2);
-                    for (int k = 0; k < kWarm; k++) e->record_step(cb, st, c, e->W_, e->H_);
+                    const int th = e->buf_H_;
+                    const int fh = e->strip_h_ > 0 ? e->H_ : 0;
+                    for (int k = 0; k < kWarm; k++) e->record_step(cb, st, c, e->W_, th, 0, fh, 0, th);
                     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
-                    for (int k = 0; k < kRuns; k++) e->record_step(cb, st, c, e->W_, e->H_);
+                    for (int k = 0; k < kRuns; k++) e->record_step(cb, st, c, e->W_, th, 0, fh, 0, th);
                     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
                     if (!dev.submit_wait(cb, &reason)) return bail("timing the tile variants: " + reason);
                     uint64_t t[2] = {0, 0};
@@ -565,13 +681,15 @@ std::unique_ptr<Executor> Executor::create(Device &dev, const Plan &plan, int in
     return e;
 }
 
-void Executor::record_step(VkCommandBuffer cb, const Step &st, int v, int W, int H) const
+void Executor::record_step(VkCommandBuffer cb, const Step &st, int v, int W, int H, int sy0, int full_H,
+                           int crop_y0, int crop_y1) const
 {
     const Dispatch &d = st.disp[v];
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, st.pipe[v]);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev_.pipeline_layout(), 0, 1, &st.set, 0, nullptr);
-    int32_t pc[4] = {0, 0, 0, 0};
+    int32_t pc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t gx, gy;
+    uint32_t pc_bytes = 16;
     if (st.concat) {
         pc[0] = W * H;
         // a 2-D grid: the guaranteed maximum per dimension is 65535 groups
@@ -587,10 +705,19 @@ void Executor::record_step(VkCommandBuffer cb, const Step &st, int v, int W, int
             pc[2] = (st.has_resid ? 1 : 0) | (st.out_clamp ? 2 : 0);
         }
         pc[3] = st.in_norm ? 1 : 0;
+        int disp_h = H;
+        if (st.is_io) {
+            pc[4] = sy0;
+            pc[5] = full_H;
+            pc[6] = crop_y0;
+            pc[7] = crop_y1;
+            pc_bytes = 32;
+            if (st.is_tail && full_H > 0 && crop_y1 < disp_h) disp_h = crop_y1;
+        }
         gx = (uint32_t)((W + d.tile_w - 1) / d.tile_w);
-        gy = (uint32_t)((H + d.tile_h - 1) / d.tile_h);
+        gy = (uint32_t)((disp_h + d.tile_h - 1) / d.tile_h);
     }
-    vkCmdPushConstants(cb, dev_.pipeline_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    vkCmdPushConstants(cb, dev_.pipeline_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
     vkCmdDispatch(cb, gx, gy, 1);
     step_barrier(cb);
 }
@@ -598,7 +725,20 @@ void Executor::record_step(VkCommandBuffer cb, const Step &st, int v, int W, int
 bool Executor::record(VkCommandBuffer cb, int w, int h) const
 {
     if (w > in_w() || h > in_h() || grid_.mismatch(w, h, u_)) return false;
-    for (const Step &st : steps_) record_step(cb, st, st.variant, w / u_, h / u_);
+    const int W = w / u_, H = h / u_;
+    if (strip_h_ <= 0 || H <= buf_H_) {
+        for (const Step &st : steps_) record_step(cb, st, st.variant, W, H);
+        return true;
+    }
+    for (int y0 = 0; y0 < H; y0 += strip_h_) {
+        const int y1 = y0 + strip_h_ < H ? y0 + strip_h_ : H;
+        const int sy0 = y0 > strip_halo_ ? y0 - strip_halo_ : 0;
+        const int sy1 = y1 + strip_halo_ < H ? y1 + strip_halo_ : H;
+        const int sh = sy1 - sy0;
+        const int crop_y0 = y0 - sy0;
+        const int crop_y1 = y1 - sy0;
+        for (const Step &st : steps_) record_step(cb, st, st.variant, W, sh, sy0, H, crop_y0, crop_y1);
+    }
     return true;
 }
 
@@ -621,9 +761,11 @@ std::string Executor::profile() const
     const double tick_ns = dev_.info().timestamp_ns;
     if (tick_ns <= 0 || steps_.empty()) return {};
     const uint32_t n = (uint32_t)steps_.size();
+    const int nstrips = (strip_h_ > 0 && H_ > buf_H_) ? (H_ + strip_h_ - 1) / strip_h_ : 1;
+    const uint32_t total_steps = n * (uint32_t)nstrips;
     VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qpi.queryCount = n + 1;
+    qpi.queryCount = total_steps + 1;
     VkQueryPool qp = VK_NULL_HANDLE;
     if (vkCreateQueryPool(dev_.device(), &qpi, nullptr, &qp) != VK_SUCCESS) return {};
     std::string why;
@@ -634,33 +776,49 @@ std::string Executor::profile() const
         dev_.submit_wait(cb, &why);
     }
     VkCommandBuffer cb = dev_.begin();
-    vkCmdResetQueryPool(cb, qp, 0, n + 1);
+    vkCmdResetQueryPool(cb, qp, 0, total_steps + 1);
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
-    for (uint32_t i = 0; i < n; i++) {
-        record_step(cb, steps_[i], steps_[i].variant, W_, H_);
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, i + 1);
+    uint32_t q = 0;
+    if (nstrips == 1) {
+        for (uint32_t i = 0; i < n; i++) {
+            record_step(cb, steps_[i], steps_[i].variant, W_, H_);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, ++q);
+        }
+    } else {
+        for (int y0 = 0; y0 < H_; y0 += strip_h_) {
+            const int y1 = y0 + strip_h_ < H_ ? y0 + strip_h_ : H_;
+            const int sy0 = y0 > strip_halo_ ? y0 - strip_halo_ : 0;
+            const int sy1 = y1 + strip_halo_ < H_ ? y1 + strip_halo_ : H_;
+            const int sh = sy1 - sy0;
+            const int crop_y0 = y0 - sy0;
+            const int crop_y1 = y1 - sy0;
+            for (uint32_t i = 0; i < n; i++) {
+                record_step(cb, steps_[i], steps_[i].variant, W_, sh, sy0, H_, crop_y0, crop_y1);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, ++q);
+            }
+        }
     }
     std::string out;
     if (dev_.submit_wait(cb, &why)) {
-        std::vector<uint64_t> ts(n + 1, 0);
-        vkGetQueryPoolResults(dev_.device(), qp, 0, n + 1, ts.size() * 8, ts.data(), 8,
+        std::vector<uint64_t> ts(total_steps + 1, 0);
+        vkGetQueryPoolResults(dev_.device(), qp, 0, total_steps + 1, ts.size() * 8, ts.data(), 8,
                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
         std::map<std::string, std::pair<int, double>> by_mod;
         double total = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            const double ms = (double)(ts[i + 1] - ts[i]) * tick_ns * 1e-6;
+        for (uint32_t qi = 0; qi < total_steps; qi++) {
+            const double ms = (double)(ts[qi + 1] - ts[qi]) * tick_ns * 1e-6;
             total += ms;
-            auto &e = by_mod[steps_[i].disp[steps_[i].variant].module];
+            auto &e = by_mod[steps_[qi % n].disp[steps_[qi % n].variant].module];
             e.first++;
             e.second += ms;
         }
         char buf[192];
         for (const auto &kv : by_mod) {
-            std::snprintf(buf, sizeof buf, "  %-42s x%2d  %7.3f ms (%5.3f each)\n", kv.first.c_str(), kv.second.first,
+            std::snprintf(buf, sizeof buf, "  %-42s x%3d  %7.3f ms (%5.3f each)\n", kv.first.c_str(), kv.second.first,
                           kv.second.second, kv.second.second / kv.second.first);
             out += buf;
         }
-        std::snprintf(buf, sizeof buf, "  total %.3f ms\n", total);
+        std::snprintf(buf, sizeof buf, "  total %.3f ms (%d strips)\n", total, nstrips);
         out += buf;
     }
     vkDestroyQueryPool(dev_.device(), qp, nullptr);
